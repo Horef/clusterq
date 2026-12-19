@@ -20,7 +20,7 @@ Layers, bottom up (docs/design.md section 2.1): `common.py` (errors, state names
 | `scripts.py` | The generated scripts: a task's command, the job wrapper (job.sh), the sbatch line and the submission script. | `chain`, `cli` |
 | `slurm.py` | Reading Slurm's text: job ids, squeue -r rows ('%F/%K/...'), sacct rows and times (the cluster's epoch), and the cluster's state for lanes (sinfo, sacctmgr qos and assoc, scontrol partition, config and reservations). | `adopt`, `cli`, `lanes`, `snapshot` (+3) |
 | `snapshot.py` | The cluster's state for lanes: one read script (light reads, one call) and the Snapshot it parses into. | `api`, `cli`, `lanes`, `test_lanes` |
-| `state.py` | Reading runs from the cluster and deriving each task's state (docs/design_0.1.md section 5; adopted runs, design.md section 4); rendering and the local cache. | `api`, `chain`, `cli`, `usage` |
+| `state.py` | Reading runs from the cluster and deriving each task's state (docs/design.md section 13; adopted runs, design.md section 4); rendering and the local cache. | `api`, `chain`, `cli`, `usage` |
 | `transport.py` | Running a generated bash script on the cluster: over ssh (BatchMode, ControlMaster) or locally; quoting and locks. | `adopt`, `api`, `chain`, `cli` (+3) |
 | `usage.py` | Measured resources: MaxRSS, elapsed and CPU use of done tasks, the suggested next request, kinds. | `cli` |
 <!-- docmap:end -->

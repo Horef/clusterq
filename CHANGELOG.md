@@ -2,6 +2,10 @@
 
 Newest first.
 
+## 0.4.1 (2026-12-19): a README for people
+- The README is now a short start for lab members: what you need once (with a Windows/WSL section), three steps (install and check, submit your code, check it) and the next common needs. The full manual moved to `docs/guide.md`.
+- One design document: the still-current rules of the 0.1 design (cluster state, the wrapper, deciding a task's state) are now in `docs/design.md`.
+
 ## 0.4.0 (2026-12-19): ready for every ELSC user
 - **Own partitions per user.** Without `lanes.own`, own partitions now come from the user's Slurm associations (`sacctmgr show assoc user=$USER`): each partition named with a QOS nothing preempts, that QOS its normal QOS, in sacctmgr's order. `clusterq lanes` and `clusterq doctor` print which partitions were taken and why (and the associations that made none own). A pinned `lanes.own` (with `partitions.<p>.qos`) wins: associations never add a partition to it. With neither, lanes and chain planning refuse ("no own partition") and say how to pin. A config without a `[lanes]` table is now valid. `doctor` reads the QOS and associations too (one more `sacctmgr` in its single call) and fails on an ownership error.
 - **The shipped `elsc` profile is for any ELSC user**: no default partition (Slurm's default and the association's QOS), only the cluster-wide partitions `elscn.q` and `gpu.q` with their QOS, no node exclusions, **borrowing off** (`borrow = true` to opt in). One lab's former policy (pinned own list, node exclusions, borrowing on) moved to `profiles/examples/ss-labs.toml` (`clusterq init --profile examples/ss-labs`); `init` lists nested profiles and says what to check next.

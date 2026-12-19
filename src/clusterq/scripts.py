@@ -45,7 +45,7 @@ def cmd_sh(name: str, command: str, setup: list[str], env: dict[str, str], redac
 
 
 def job_sh(name: str, root: str, cwd: str) -> str:
-    """The wrapper sbatch runs for every task (docs/design_0.1.md section 5)."""
+    """The wrapper sbatch runs for every task (docs/design.md section 12)."""
     return f"""#!/bin/bash
 # clusterq wrapper of run {name} (generated; do not edit). One start and one end record per execution
 # (index, job, requeue count); gate on the pinned upstream executions; run cmd.sh in the working directory;
@@ -149,7 +149,7 @@ def sbatch_line(cfg: Config, name: str, res: dict, indices: list[int], max_runni
 def submit_script(cfg: Config, name: str, files: dict[str, str], sbatch: str, attempt: int, indices: list[int],
                   res: dict, token: str, pins: list[tuple], new_run: bool, expect_rev: str | None,
                   rev_cwd: str | None, replace: bool) -> str:
-    """One locked mutation: (create the run,) write the intent and pins, sbatch, record the job (docs/design_0.1.md 3)."""
+    """One locked mutation: (create the run,) write the intent and pins, sbatch, record the job (docs/design.md section 11)."""
     L = ["set -u", f"ROOT={rq(cfg.root)}", f'R="$ROOT/runs/{name}"', 'mkdir -p "$ROOT/runs" || exit 14']
     if new_run:
         if replace:

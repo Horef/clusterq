@@ -1,6 +1,6 @@
 # clusterq profile: the ELSC cluster (Slurm), for any ELSC user. `clusterq init --profile elsc` copies it to
 # ~/.config/clusterq/config.toml; edit the copy (host, mail_user), not this file. A lab may hand its members a profile
-# of its own instead (profiles/examples/ss-labs.toml is one; README: "A lab's own profile").
+# of its own instead (profiles/examples/ss-labs.toml is one; docs/guide.md: "A lab's own profile").
 default_cluster = "elsc"
 
 [clusters.elsc]
@@ -34,7 +34,7 @@ qos = "elsc-qos"
 [clusters.elsc.partitions."gpu.q"]
 qos = "gpu-qos"
 
-# Lanes (README "Lanes"; `clusterq lanes --for ...` shows them). Your own partitions come from your associations
+# Lanes (docs/guide.md "Your partitions (lanes)"; `clusterq lanes --for ...` shows them). Your own partitions come from your associations
 # (`sacctmgr show assoc user=$USER`: each partition named there with a QOS nothing preempts; on ELSC every lab has
 # elscn.q and gpu.q, and a lab's own partitions besides). `clusterq lanes` and `clusterq doctor` print which and why. To
 # pin them instead (also the preference order), add `own = ["P", ...]` here with `partitions."P".qos` for each.

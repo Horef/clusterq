@@ -1,4 +1,4 @@
-"""Reading runs from the cluster and deriving each task's state (docs/design_0.1.md section 5; adopted runs, design.md section 4); rendering and the local cache."""
+"""Reading runs from the cluster and deriving each task's state (docs/design.md section 13; adopted runs, design.md section 4); rendering and the local cache."""
 
 from __future__ import annotations
 
@@ -319,7 +319,7 @@ def derive_adopted(run: Run, sq: dict, sa: dict, now: float, settle: float) -> N
 
 def derive(run: Run, sq: dict, sa: dict, now: float, settle: float) -> None:
     """Each expected index's state from the latest submission's Slurm element and that execution's records
-    (docs/design_0.1.md section 5): done needs both COMPLETED 0:0 and a done record; disagreement settles, then is unresolved."""
+    (docs/design.md section 13): done needs both COMPLETED 0:0 and a done record; disagreement settles, then is unresolved."""
     latest = run.latest()
     run.tasks = {}
     for i in run.indices:

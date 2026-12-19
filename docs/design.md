@@ -1,8 +1,8 @@
 # clusterq design
 
-Status: current (0.2 architecture as built; section 3.1 revised for 0.4 on 2026-12-19)
+Status: current (verified 2026-12-19)
 
-This document describes the 0.2 architecture and the 0.4 ownership update (§3.1). Migration plans and review decisions reflect the December 2026 design process. See the [user guide](../README.md) for current defaults and the [original design](design_0.1.md) for wrapper and task state rules. Site examples use aliases for lab partitions, QOS, job names and IDs.
+Sections 1–10 describe the architecture, the 0.4 ownership update (§3.1) and the December 2026 migration plans and review decisions. Sections 11–17 describe how submitted tasks run and how the client checks them. See the [full guide](guide.md) for current commands and defaults. Site examples use aliases for lab partitions, QOS, job names and IDs.
 
 Claims are tagged **[E]** established (code read, a test, or the cluster said so on 2026-12-18), **[P]** plausible (reasoned, untested), **[U]** unresolved. `cli.py` means clusterq 0.1 at `c802206` unless a commit is named; DG means DendroGrad at `0c5ef8d` (`src/dendrograd/pipeline/`, `src/dendrograd/stage_records.py`, `cluster/`).
 
@@ -236,3 +236,65 @@ A partition QOS can impose an additional limit on killable jobs unless the job Q
 The site used Slurm 22.05.11 with requeue enabled and QOS preemption. The scheduler applied `MAX_TRES` billing and lacked `sbatch --immediate`. See §3 for how those settings affect placement.
 
 With illustrative IDs, `squeue -o '%i|%A|%F|%K|%a'` returns `101_0|101|101|0|lab-own`. The last field is the account. Accounting can combine a pending range into one row such as `101_[0-15%2]`.
+
+## 11. State on the cluster
+
+The remote root (default `~/.clusterq`) belongs to one user. Under `runs/<run>/`, the expected logical indices determine the denominator even when Slurm has no rows yet. Adopted runs use the separate evidence rules in §4.
+
+| Run files | Purpose |
+|---|---|
+| `spec.json`, `indices`, optional `items.txt` | Request, expected tasks and retained input lines. Logical task i reads line i+1. |
+| `job.sh`, `cmd.sh`, `done`, `reuse_done` | Wrapper, setup and command, optional output patterns and reuse marker. |
+| `.lock/`, `subs/<token>.intent`, `pins/<token>`, `subs/<token>.job` | Serialize changes, record the intended attempt and dependencies before submission, then save the returned job ID. |
+| `submissions.tsv` | Job, attempt, indices, epoch, resources, token and array offset. An index can appear again on retry. |
+| `tasks/<index>.<job>.<restart>.start` and `.end` | Execution identity, timing, host and code revision at start, outcome, exit codes and reason at end. Each record is published by renaming a temporary file so nodes need no shared append log. |
+| `logs/<job>_<physical-index>.out`, `cancelled` | Slurm output by array element and cancellation requests by index set and time. |
+| `usage.json` | Measurements for reuse (§15). |
+
+If submission loses its reply, check the intent against the Slurm comment token with `reconcile` before retrying. See §5.4 for chain journals. Local JSON and Markdown summaries are caches. Removing notification history can repeat messages.
+
+## 12. The wrapper
+
+The node adds the submission offset to the Slurm array index, reads the item and records the start, including the restart count. It checks the upstream pins (§14), changes to the requested directory and runs `cmd.sh` under Bash with pipefail. Setup failures, command errors and trapped termination signals leave reasons in the end record when possible.
+
+After exit zero, each `--done` pattern must match at least one nonempty regular file. The wrapper substitutes `{task}`, `{item}`, `{attempt}` and `{restart}` before globbing. File modification time in whole seconds must be at least the start time unless `--reuse-done` is set. Another writer can satisfy this test, so give concurrent tasks distinct paths.
+
+The wrapper returns zero for done. It uses 94 for a directory change failure, 95 for a blocked dependency, 96 for missing, empty or stale output and 98 for a record write failure. A hard kill may leave only the start record.
+
+## 13. Deciding a task's state
+
+For each expected index, use its latest submission and the highest restart visible across start and end records for that job. With no submission, a pending intent means reconciliation is in progress. Otherwise the task is unresolved. Read Slurm before the records and look up the physical element (logical index minus offset). Apply these rules in order.
+
+1. A queue row wins over old execution records, including on requeue. Active accounting rows also keep a task running or pending. A pending dependency reason alone cannot end a task.
+2. Accounting `COMPLETED` requires exit `0:0` and a done end record for **done**. A failed or blocked end record keeps that outcome. Other disagreements stay pending for `settle_s` from the accounting end or, if absent, submission. Then they become **unresolved**.
+3. Out of memory and timeout count as **failed** even without records. Other recognized Slurm failures count as failed unless the wrapper recorded **blocked**.
+4. For `CANCELLED`, a covering cancellation request at or after submission means **cancelled**. Otherwise a task with no start and a failed, blocked or absent pinned upstream result is blocked. Other cancellations count as failures.
+5. With no accounting state, a covering cancellation request also counts as cancelled. Remaining missing or unrecognized states settle from the later of submission and recorded end, then become unresolved. A query error interrupts the read.
+
+A run finishes when every expected task is terminal. Ordinary retry selects failed, blocked and cancelled tasks. Unresolved tasks require investigation.
+
+## 14. Dependencies between standalone runs
+
+`--after UP:ok` (the default condition) pins each upstream index to its latest job. `:each` requires and pins matching logical indices. Both reject known bad or unresolved prerequisites. `:any` waits for termination without checking success. Numeric job IDs use Slurm dependencies directly.
+
+For named runs, Slurm waits on in-flight jobs. Use `afterok` for ok only when the job still owns all its indices. For each, `aftercorr` also requires one in-flight job covering the requested indices. Otherwise use `afterany` and let the wrapper enforce success. For each required pin it checks the highest restart across starts and ends. A new start alone invalidates an older success.
+
+Retrying an upstream standalone run leaves its dependents in place. Retry the downstream run separately to pin current jobs. Multi-stage plans use physical targets (§2.3) and [chain retry](guide.md#chains-of-stages).
+
+## 15. Resources from measured peaks
+
+`usage` uses accounting for done tasks only. A killed task cannot establish its requirement. Multiply the largest measured MaxRSS by `headroom_mem` and the longest elapsed time by `headroom_time`. Count missing RSS observations separately. Sampling can miss a memory peak. CPU efficiency (total CPU time divided by elapsed time and allocated CPUs) is an average and does not determine the CPU request.
+
+For a named kind, saved summaries live under `kinds/<kind>/<run>.json` in the remote root. A subsequent submission can fill omitted memory and time from the largest available peaks across those summaries with profile headroom.
+
+## 16. Watching and notifications
+
+The client polls while `watch` runs. Counts changing reset the interval to its floor. Otherwise it doubles toward the profile ceiling. The watcher can wake near a running task's start plus the middle observed duration of done tasks. Polling uses jitter and backs off on connection failures. Each call has its own deadline. Watch timeout and giving up during an outage are separate outcomes.
+
+Successful polls refresh the local cache. An optional status file includes recent notification errors. Herdr delivery tracks failed, blocked and unresolved events by run, index, job, restart and state in `<cluster>.notified.json`. A failed delivery can be retried on a later poll. Completion and giving up have separate messages. While the laptop sleeps, Slurm can still send END and FAIL mail if requested. Mail reflects Slurm's verdict.
+
+## 17. Security and offline testing
+
+SSH uses batch mode, a connection timeout and a multiplexing socket under `~/.ssh` with 600 seconds of persistence. Mutation scripts ignore hangup and broken-pipe signals to reduce interrupted writes. The transport quotes paths and transfers file bodies in quoted heredocs. Treat setup and commands as trusted shell code. The submission spec records environment names, while the remote command script contains their values. Keep the root private.
+
+The [offline tests](../tests/) put fake commands on PATH. Fake SSH runs the remote script locally. Stepping the fake scheduler evaluates dependencies and runs real wrappers with Slurm variables. Tests can simulate requeue, delayed accounting, lost replies and interruption after acceptance. These checks cannot establish site mail delivery, filesystem visibility delays, accounting precision or how a particular SSH configuration shares connections. See §§4.4 and 5.6 for site observations.

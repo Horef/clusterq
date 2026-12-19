@@ -143,7 +143,7 @@ def ownership(assoc: list, qos: dict, pol: Policy) -> Ownership:
                          "none of your associations (sacctmgr show assoc user=$USER) names a partition with a QOS that "
                          "nothing preempts" + (f" ({'; '.join(o.notes)})" if o.notes else "")) +
                          ". Ask your lab or the cluster's admins which partitions are yours and pin them in your config: "
-                         "lanes.own = [\"P\", ...] and partitions.\"P\".qos = \"its normal QOS\" (README: Lanes)")
+                         "lanes.own = [\"P\", ...] and partitions.\"P\".qos = \"its normal QOS\" (docs/guide.md: Your partitions (lanes))")
     return o
 
 
