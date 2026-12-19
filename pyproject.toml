@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clusterq"
+dynamic = ["version"]
+description = "A Slurm job queue over ssh (profile for the ELSC cluster): submit, chain, watch and retry jobs, counted by success."
+readme = "README.md"
+license = { file = "LICENSE" }
+# tomllib (standard library) arrived in Python 3.11; the tool has no other dependencies.
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+clusterq = "clusterq.cli:main"
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools.dynamic]
+version = { attr = "clusterq.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+clusterq = ["profiles/*.toml", "profiles/examples/*.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]

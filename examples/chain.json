@@ -1,0 +1,24 @@
+{
+  "chain_format": 1,
+  "name": "exp1",
+  "cwd": "~",
+  "stages": [
+    {
+      "key": "train",
+      "indices": [0, 1],
+      "cmd": "mkdir -p clusterq-exp1 && echo trained > clusterq-exp1/train.$CLUSTERQ_TASK.$CLUSTERQ_ATTEMPT.$CLUSTERQ_RESTART.txt",
+      "receipt": "clusterq-exp1/train.{task}.{attempt}.{restart}.txt",
+      "requeue": "restart",
+      "resources": {"cpus": 1, "mem": "1G", "time": "10m"}
+    },
+    {
+      "key": "report",
+      "indices": [0],
+      "after": [{"stage": "train", "cond": "ok", "map": "all"}],
+      "cmd": "echo finished > clusterq-exp1/report.$CLUSTERQ_TASK.$CLUSTERQ_ATTEMPT.$CLUSTERQ_RESTART.txt",
+      "receipt": "clusterq-exp1/report.{task}.{attempt}.{restart}.txt",
+      "requeue": "never",
+      "resources": {"cpus": 1, "mem": "1G", "time": "10m"}
+    }
+  ]
+}

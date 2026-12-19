@@ -1,0 +1,52 @@
+# clusterq profile: the ELSC cluster for the ss-labs account: an example of a lab's own profile.
+# `clusterq init --profile examples/ss-labs` copies it to ~/.config/clusterq/config.toml. It is the shipped ELSC
+# profile (profiles/elsc.toml) plus the lab's policy, marked "lab:": a default partition, nodes the lab's environments
+# cannot use, own partitions pinned in the lab's preference order, and borrowing on.
+default_cluster = "elsc"
+
+[clusters.elsc]
+host = "elsc-cluster"     # an ssh alias in ~/.ssh/config (HostName, User, IdentityFile); keys only; needs the VPN
+root = "~/.clusterq"      # clusterq's state on the cluster: private to you (per user home)
+partition = "ss.q"        # lab: the default partition for `submit`
+# Polling, timeouts, settling, headroom and plan age: as in profiles/elsc.toml (reasons there).
+min_poll_s = 60
+max_poll_s = 900
+connect_timeout_s = 15
+call_timeout_s = 120
+settle_s = 300
+headroom_mem = 1.25
+headroom_time = 1.5
+plan_max_age_s = 300
+mail_user = ""            # your address, for `submit --mail`
+notify_hc = ""            # optional: a Herdr address for watch messages when --notify is not given (empty: none)
+
+[clusters.elsc.partitions."ss.q"]
+qos = "ss-cpu"
+exclude = "elscn-[42-49]"           # lab: kept from the 0.1-0.3 profile (reason not recorded here)
+
+[clusters.elsc.partitions."gpu.q"]
+qos = "gpu-qos"
+exclude = "elscn-[42-49,108-109]"   # lab: 108 (RTX 2080 Ti), 109 (V100S): no kernels in the lab's CUDA 13 envs
+
+[clusters.elsc.partitions."ss.gpu"]
+qos = "ss-gpu"
+exclude = "elscn-60"                # lab: its V100 has no kernels in the CUDA 13 envs
+
+[clusters.elsc.partitions."elscn.q"]
+qos = "elsc-qos"
+exclude = "elscn-[42-49]"
+
+# Lanes. lab: own partitions pinned (lab decision 2026-12-18: ss.q, ss.gpu, elscn.q, gpu.q, in this preference order);
+# being pinned, a new association never adds an own partition. Killable lanes are derived from the cluster.
+[clusters.elsc.lanes]
+own = ["ss.q", "gpu.q", "ss.gpu", "elscn.q"]
+# lab: borrowing on (lab decision 2026-12-18): other labs' partitions as a last resort, killable, only when free, never
+# queued there beyond the grace (reason in profiles/elsc.toml).
+borrow = true
+borrow_grace_s = 120
+never = []
+
+[clusters.elsc.lanes.borrow_owner]     # another lab's partition -> owner QOS required to verify preemption
+"burakn.q" = "burak-qos"
+"burak.gpu" = "burak-qos"
+"haim.gpu" = "haim-gpu"

@@ -1,0 +1,25 @@
+@@FORMAT 1
+@@NOW 1700000000
+@@GROUPS demo
+@@SINFO
+node-1|elscn.q*|0/8/0/8|32000|0|(null)|gpu:0|(null)|idle|
+node-2|elscn.q*|0/8/0/8|32000|0|(null)|gpu:0|(null)|idle|
+@@QOS
+elsc-qos|killable-qos|requeue|billing=2800|1500|2400
+killable-qos||cluster|gres/gpu=8||
+@@ASSOC
+cluster|demo||killable-qos
+cluster|demo|elscn.q|elsc-qos,killable-qos
+@@SQUEUE
+@@PART
+PartitionName=elscn.q AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL QoS=N/A MaxTime=6-00:00:00 PreemptMode=REQUEUE State=UP TRESBillingWeights=CPU=1
+@@CONFIG
+ClusterName             = cluster
+JobRequeue              = 1
+MaxArraySize            = 1001
+PreemptMode             = REQUEUE
+PreemptType             = preempt/qos
+PriorityFlags           = MAX_TRES
+@@RES
+No reservations in the system
+@@END

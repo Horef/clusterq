@@ -1,0 +1,18 @@
+.scratch/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+.ruff_cache/
+.DS_Store
+# secrets and machine-local files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.local.md
+.claude/settings.local.json
