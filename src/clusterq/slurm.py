@@ -60,29 +60,40 @@ def squeue_key(line: str, nfields: int) -> tuple[str, int, list[str]]:
 
 
 def slurm_tables(extra: dict) -> tuple[dict, dict]:
-    """squeue and sacct lines -> {(job, index): row}. The verdict uses array-element rows; steps add MaxRSS only."""
+    """squeue and sacct lines -> {(job, index): row}. The verdict uses array-element rows; steps add MaxRSS only.
+    An element's own sacct row ('J_I') wins over a range row ('J_[a-b]'), whatever their order; a range row speaks
+    only for elements with no row of their own."""
     sq: dict[tuple[str, int], dict] = {}
     for line in extra["squeue"]:
         job, i, f = squeue_key(line, 6)
         sq[(job, i)] = {"state": f[2].strip(), "reason": f[3].strip(), "time": f[4].strip(), "node": f[5].strip()}
     sa: dict[tuple[str, int], dict] = {}
+    best: dict[tuple[str, int], tuple] = {}     # element -> rank of the row its fields came from
     names = SACCT_FIELDS.split(",")
-    for line in extra["sacct"]:
+    for seq, line in enumerate(extra["sacct"]):
         f = line.split("|")
         if len(f) < len(names):
             continue
         row = dict(zip(names, f))
         job, idxs, step = parse_jobid(row["JobID"])
+        own = idxs is None or "[" not in row["JobID"]      # 'J_I' (or a plain job) is the element's own row; 'J_[a-b]' a range
         for i in (idxs if idxs is not None else [0]):
             e = sa.setdefault((job, i), {"maxrss_mb": None})
             if step == "":
+                # An element's own row always beats a range row (a pending remainder 'J_[2-3]' that scancel marked
+                # CANCELLED covers elements that have since run); within a kind, the later start, end, then row wins.
+                st, en = parse_slurm_epoch(row["Start"]), parse_slurm_epoch(row["End"])
+                rank = (own, st if st is not None else -1.0, en if en is not None else -1.0, seq)
+                if rank < best.get((job, i), rank):
+                    continue
+                best[(job, i)] = rank
                 cpus = int(row["AllocCPUS"]) if row["AllocCPUS"].isdigit() else 1
                 e.update(state=row["State"].split()[0] if row["State"] else "", state_full=row["State"],
                          exitcode=row["ExitCode"], elapsed_s=parse_duration_s(row["Elapsed"]),
                          reqmem_mb=parse_mem_mb(row["ReqMem"], cpus, bare_unit="M"),
                          timelimit_s=parse_duration_s(row["Timelimit"]), cpus=cpus,
                          totalcpu_s=parse_duration_s(row["TotalCPU"]), node=row["NodeList"],
-                         start=parse_slurm_epoch(row["Start"]), end=parse_slurm_epoch(row["End"]))
+                         start=st, end=en)
             rss = parse_mem_mb(row["MaxRSS"]) if row["MaxRSS"] else None
             if rss is not None:
                 e["maxrss_mb"] = max(e["maxrss_mb"] or 0.0, rss)

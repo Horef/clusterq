@@ -659,3 +659,47 @@ def test_mail_asks_slurm_for_end_and_fail_mail_to_mail_user_and_retry_keeps_it(e
     assert "--mail-type=END,FAIL" in argv and argv[argv.index("--mail-user") + 1] == "user'1@example.org", argv
     e.cq("submit", "--name", "q", "--cwd", e.work, "--", "true")
     assert not any(a.startswith("--mail") for a in e.db()["jobs"]["1002"]["argv"])
+
+
+# ---- sacct rows: an element's own row beats a range / pending-remainder row (observed on ELSC, array 576025)
+_SA_OWN = ["576025_0|COMPLETED|0:0|02:20:42|||1-00:00:00|4|00:00:00|n1|1766214253|1766222695",
+           "576025_1|COMPLETED|0:0|02:42:24|||1-00:00:00|4|00:00:00|n1|1766214327|1766223471",
+           "576025_2|COMPLETED|0:0|02:16:25|||1-00:00:00|4|00:00:00|n1|1766222714|1766230899"]
+_SA_RANGE = "576025_[2-3]|CANCELLED by 10647|0:0|00:00:00|||1-00:00:00|4|00:00:00|None assigned|None|1766221416"
+
+
+def _array_run(sacct_rows):
+    from clusterq import slurm, state
+    run = state.Run("r")
+    run.exists = True
+    run.spec = {"indices": [0, 1, 2, 3]}
+    run.subs = [{"job": "576025", "attempt": 0, "indices": [0, 1, 2, 3], "epoch": 1766200000, "token": "t"}]
+    for i in (0, 1, 2):
+        run.recs[(i, "576025", 0)] = {"start": {"start": "1766214253"}, "end": {"status": "done", "end": "1766230899"}}
+    sq, sa = slurm.slurm_tables({"squeue": [], "sacct": sacct_rows})
+    state.derive(run, sq, sa, 1766300000.0, 60.0)
+    return run, sa
+
+
+@pytest.mark.parametrize("rows", [_SA_OWN + [_SA_RANGE], [_SA_RANGE] + _SA_OWN, [_SA_OWN[2], _SA_RANGE] + _SA_OWN[:2]],
+                         ids=["range last", "range first", "range between"])
+def test_own_row_beats_range_row(rows):
+    run, sa = _array_run(rows)
+    assert [run.tasks[i]["state"] for i in range(4)] == ["done", "done", "done", "failed"]
+    assert sa[("576025", 2)]["state"] == "COMPLETED" and sa[("576025", 2)]["end"] == 1766230899
+    assert sa[("576025", 3)]["state"] == "CANCELLED"       # no own row: the range row speaks for it
+
+
+def test_range_row_alone_cancels_elements_that_never_started():
+    from clusterq import slurm
+    _, sa = slurm.slurm_tables({"squeue": [], "sacct": [_SA_RANGE]})
+    assert {k: v["state"] for k, v in sa.items()} == {("576025", 2): "CANCELLED", ("576025", 3): "CANCELLED"}
+    assert all(v["start"] is None for v in sa.values())
+
+
+def test_later_row_wins_within_one_kind():
+    from clusterq import slurm
+    rows = ["9_1|FAILED|1:0|00:01:00|||1:00:00|1|0|n1|100|160", "9_1|COMPLETED|0:0|00:01:00|||1:00:00|1|0|n1|200|260",
+            "9_[1-2]|PENDING|0:0|00:00:00|||1:00:00|1|0|None|None|None"]
+    _, sa = slurm.slurm_tables({"squeue": [], "sacct": rows})
+    assert sa[("9", 1)]["state"] == "COMPLETED" and sa[("9", 2)]["state"] == "PENDING"

@@ -2,6 +2,9 @@
 
 Newest first.
 
+## 0.4.2 (2026-12-20): an element's own sacct row wins
+- Fix: an array element that ran and completed was reported CANCELLED when `sacct` also listed a pending-remainder row (`JOB_[2-3]`, cancelled with `scancel JOB_3` before element 2 started). The range row was read after the element's own row and overwrote it. An element's own row (`JOB_I`) now always wins over a range row, whatever their order; a range row speaks only for elements with no row of their own; among rows of one kind the later start, then end, wins. Tests use the rows seen on ELSC.
+
 ## 0.4.1 (2026-12-19): a README for people
 - The README is now a short start for lab members: what you need once (with a Windows/WSL section), three steps (install and check, submit your code, check it) and the next common needs. The full manual moved to `docs/guide.md`.
 - One design document: the still-current rules of the 0.1 design (cluster state, the wrapper, deciding a task's state) are now in `docs/design.md`.
