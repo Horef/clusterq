@@ -358,3 +358,92 @@ def test_example_preview_is_offline(tmp_path):
     assert not marker.exists()
     assert "exp1.train" in result.stdout and "exp1.report" in result.stdout
     assert "nothing submitted" in result.stdout
+
+
+def test_a_task_slurm_dropped_unstarted_after_its_upstream_failed_is_blocked_not_unresolved_and_retry_takes_it(e: Env):
+    (e.work / "fail").mkdir()
+    (e.work / "fail" / "up.0").write_text("x")
+    c = chain(e, "nb", [fstage("up", [0, 1]), fstage("down", [0, 1], after=[{"stage": "up", "cond": "ok", "map": "each"}])])
+    e.cq("chain", "submit", c, "--snapshot", snapfile(e))
+    e.step()
+    dn = holding(e, "nb.down", 0)
+    with_db = e.db()
+    del with_db["jobs"][dn]["tasks"]["0"]                       # neither squeue nor sacct lists element 0 (no accounting row)
+    (e.fs / "db.json").write_text(json.dumps(with_db))
+    s = e.status("nb.up", "nb.down")
+    assert counts(s, "nb.down") == {"pending": 1, "done": 1} and "settling" in next(
+        t for t in s["nb.down"]["tasks"] if t["index"] == 0)["reason"], s["nb.down"]
+    time.sleep(2.5)                                              # SETTLE (2 s) in test_clusterq
+    s = e.status("nb.up", "nb.down")
+    t0 = next(t for t in s["nb.down"]["tasks"] if t["index"] == 0)
+    assert counts(s, "nb.down") == {"blocked": 1, "done": 1}, s["nb.down"]
+    assert t0["reason"] == "upstream nb.up task 0 failed; never started (Slurm keeps no record of it)", t0
+    e.cq("chain", "status", "nb", "--check", ok=3)               # a failure, not 6 (unresolved)
+    (e.work / "fail" / "up.0").unlink()
+    p = e.cq("chain", "retry", "nb", "up", "--snapshot", snapfile(e), "--dry-run")
+    assert "nb.up tasks 0" in p.stdout and "nb.down tasks 0" in p.stdout and "unresolved" not in p.stderr, p.stdout + p.stderr
+    e.cq("chain", "retry", "nb", "up", "--snapshot", snapfile(e))
+    e.step()
+    s = e.status("nb.up", "nb.down")
+    assert counts(s, "nb.up") == {"done": 2} and counts(s, "nb.down") == {"done": 2}, s
+
+
+def test_a_task_slurm_does_not_know_stays_unresolved_when_no_upstream_failed(e: Env):
+    c = chain(e, "nu", [stage("up", [0, 1]), stage("down", [0, 1], after=[{"stage": "up", "cond": "ok", "map": "each"}])])
+    e.cq("chain", "submit", c, "--snapshot", snapfile(e))
+    e.step()
+    dn = holding(e, "nu.down", 0)
+    db = e.db()
+    del db["jobs"][dn]["tasks"]["0"]
+    (e.fs / "db.json").write_text(json.dumps(db))
+    time.sleep(2.5)
+    s = e.status("nu.down")
+    t0 = next(t for t in s["nu.down"]["tasks"] if t["index"] == 0)
+    assert counts(s, "nu.down") == {"unresolved": 1, "done": 1} and "Slurm does not know job" in t0["reason"], s
+    e.cq("chain", "status", "nu", "--check", ok=6)
+
+
+# ---- derive() on the "Slurm shows nothing" branch, replayed from rows (no fake Slurm): blocked only when nothing at all is visible
+def _dropped(sacct=(), recs=None, pin=None):
+    from clusterq import slurm, state
+    run = state.Run("down")
+    run.exists = True
+    run.spec = {"indices": [0]}
+    run.subs = [{"job": "22", "attempt": 1, "indices": [0], "epoch": 10, "token": "t"}]
+    run.pins["t"] = [dict({"cond": "each", "up": "up", "index": 0, "job": "21", "status": "failed"}, **(pin or {}))]
+    run.recs.update(recs or {})
+    sq, sa = slurm.slurm_tables({"squeue": [], "sacct": list(sacct)})
+    state.derive(run, sq, sa, 400.0, 300.0)
+    return run.tasks[0]
+
+
+_ROW = "22_0|{state}|0:0|00:00:01|||00:10:00|1|00:00:00|n1|15|16"
+
+
+@pytest.mark.parametrize("sacct, recs", [
+    ([_ROW.format(state="SOMETHING_NEW")], None),                                   # an unrecognised accounting state
+    ([_ROW.format(state="")], None),                                                # a blank state with times
+    (["22_0.batch|COMPLETED|0:0|00:00:01|10M||00:10:00|1|00:00:00|n1|15|16"], None),   # a lone step row
+    ([], {(0, "22", 0): {"end": {"status": "done", "start": "15", "end": "16"}}}),     # a wrapper end alone
+    ([], {(0, "22", 0): {"start": {"start": "15"}}}),                               # a wrapper start alone
+], ids=["unrecognised state", "blank state with times", "lone .batch row", "wrapper end alone", "wrapper start alone"])
+def test_any_trace_of_an_execution_keeps_a_dropped_task_unresolved(sacct, recs):
+    t = _dropped(sacct, recs)
+    assert t["state"] == "unresolved" and "never started" not in t["reason"], t
+
+
+def test_a_dropped_task_with_no_trace_and_a_failed_upstream_is_blocked():
+    t = _dropped()
+    assert t["state"] == "blocked" and t["reason"] == "upstream up task 0 failed; never started (Slurm keeps no record of it)", t
+
+
+def test_an_upstream_pin_with_no_record_is_blocked_but_the_reason_says_it_is_inferred():
+    t = _dropped(pin={"status": "none"})
+    assert t["state"] == "blocked" and "no record visible (inferred: it never ran)" in t["reason"], t
+
+
+@pytest.mark.parametrize("pin", [{"cond": "any"}, {"cond": "each", "index": 1}, {"status": "started"}, {"status": "done"}],
+                         ids=["any pin", "each pin of another index", "upstream still running", "upstream done"])
+def test_a_dropped_task_stays_unresolved_when_its_pin_does_not_block_it(pin):
+    t = _dropped(pin=pin)
+    assert t["state"] == "unresolved" and "Slurm does not know job 22_0" in t["reason"], t

@@ -440,7 +440,7 @@ def test_config_errors(e: Env):
     p = e.cq("status", "x", ok=1)
     assert "lacks settle_s" in p.stderr, p.stderr
     cfgp.unlink()
-    p = e.cq("status", ok=1)
+    p = e.cq("status", ok=8)                                   # no config: its own exit code (was 1)
     assert "clusterq init" in p.stderr
     e.cq("init", "--profile", "elsc")
     e.cq("init", "--profile", "elsc", ok=1)
@@ -703,3 +703,24 @@ def test_later_row_wins_within_one_kind():
             "9_[1-2]|PENDING|0:0|00:00:00|||1:00:00|1|0|None|None|None"]
     _, sa = slurm.slurm_tables({"squeue": [], "sacct": rows})
     assert sa[("9", 1)]["state"] == "COMPLETED" and sa[("9", 2)]["state"] == "PENDING"
+
+
+def test_no_config_exits_8_and_says_whether_this_looks_like_a_cluster_node(e: Env):
+    (e.home / ".config" / "clusterq" / "config.toml").unlink()
+    e.env["XDG_CONFIG_HOME"] = str(e.tmp / "empty")            # an empty config folder
+    p = e.cq("chain", "status", "x", ok=8)                     # the fake Slurm's sinfo is on PATH: a cluster node
+    assert "no clusterq config on this machine" in p.stderr and "looks like a Slurm cluster node" in p.stderr, p.stderr
+    assert "says nothing about your jobs" in p.stderr and "clusterq init" in p.stderr and p.stdout == "", p.stderr
+    e.cq("status", "--check", ok=8)                            # a health check must not read it as a state (0, 3, 5, 6, 7)
+    e.env["PATH"] = "/usr/bin:/bin"                            # no sinfo, no squeue: an ordinary machine
+    p = e.cq("chain", "status", "x", ok=8)
+    assert "no config at" in p.stderr and "clusterq init" in p.stderr and "Slurm cluster node" not in p.stderr, p.stderr
+    e.env["SLURM_JOB_ID"] = "7"                                # inside a job: SLURM_* set
+    assert "looks like a Slurm cluster node" in e.cq("ls", ok=8).stderr
+    e.env.pop("SLURM_JOB_ID")
+    p = e.cq("init", "--profile", "elsc")                      # init on an ordinary machine writes quietly
+    assert "cluster node" not in p.stderr, p.stderr
+    e.cq("init", "--force", "--profile", "elsc", ok=0)
+    e.env["PATH"] = f"{e.bin}:/usr/bin:/bin"
+    assert "looks like a Slurm cluster node" in e.cq("init", "--force", "--profile", "elsc").stderr
+    assert "8 no clusterq config" in e.cq("--help").stdout

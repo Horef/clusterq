@@ -190,8 +190,8 @@ Replace YYYY-MM-DD with the earliest date to include. Adoption only tracks jobs.
 |---|---|
 | `N failed` with `OUT_OF_MEMORY` or `TIMEOUT` | Check `clusterq status RUN --json` for elapsed time, limits and peak memory when available. `usage` measures done tasks only. For ordinary runs adjust requests with `clusterq retry RUN --mem 8G --time 2h`. |
 | `failed` with `done files missing, empty or older than this attempt` | the command exited 0 but did not write what `--done` names (check the path, relative to `--cwd`) |
-| `blocked` | an upstream task failed: retry the upstream run first, then this one |
-| `unresolved` | Evidence is inconclusive after `settle_s`. Inspect `clusterq logs RUN --task I` for ordinary jobs. **Confirm the old job has stopped** with Slurm or an admin before `clusterq retry RUN --tasks I --force`. For adopted jobs use the original tool. |
+| `blocked` | an upstream task failed: retry the upstream run first, then this one. The reason says whether Slurm cancelled it or it "never started (Slurm keeps no record of it)": either way `clusterq chain retry` takes it with its upstream stage |
+| `unresolved` | Evidence is inconclusive after `settle_s` (Slurm does not know the job and no upstream failed, say). Inspect `clusterq logs RUN --task I` for ordinary jobs. **Confirm the old job has stopped** with Slurm or an admin before `clusterq retry RUN --tasks I --force`. For adopted jobs use the original tool. |
 | "ended unclearly" or an ssh error after submit/retry | the job may have reached Slurm. Do **not** resubmit: `clusterq status RUN`, then `clusterq reconcile RUN` for ordinary runs. For chains run `clusterq chain reconcile NAME`. Stop if ambiguous or complete. Only for confirmed missing submissions run `clusterq chain reconcile NAME --resume`. |
 | `doctor`: `no own partition` | your Slurm associations name no partition with a normal QOS (`sacctmgr show assoc user=$USER`); ask your lab for its profile or the admins for an association |
 
@@ -376,6 +376,7 @@ clusterq watch --all-active >clusterq-watch.log 2>&1 &
 | 0 | All done or empty selection |
 | 4 | Watch timeout |
 | 2 | Unreachable, including watch giving up |
+| 8 | No clusterq config on this machine (any command). Nothing was asked of Slurm, so it says nothing about your jobs: run clusterq where `clusterq init` was done |
 | 1 | Usage error |
 
 ## The config file
@@ -433,4 +434,3 @@ Once dependencies are installed the suite needs no cluster and no network (about
 - Report results as counts against the expected tasks (`clusterq status RUN --check`, `--json` for parsing), never "N jobs submitted" or "files exist".
 - Start `clusterq watch` in the background instead of sleeping in the foreground; one watcher covers all runs with `--all-active`.
 - Never resubmit blindly after an unclear answer: `status`, then `reconcile`.
-- `docs/history/agent_cases.md` holds judged scenarios (task + rubric) for evaluating agents that use the tool.

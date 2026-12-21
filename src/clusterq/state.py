@@ -382,8 +382,22 @@ def derive(run: Run, sq: dict, sa: dict, now: float, settle: float) -> None:
         elif now - max(sub["epoch"], (end or {}).get("end") and int(end["end"]) or 0) < settle:
             t["state"], t["reason"] = "pending", "settling: Slurm does not show the job yet"
         else:
-            t["reason"] = (f"Slurm does not know job {job}_{i} (after {settle:g} s)"
-                           + (f"; its record says {end.get('status')}" if end else ""))
+            # Slurm shows nothing for it, past settle: no queue row, no accounting row of any kind (an unrecognised or blank
+            # state, a lone step row, times without a state all count as evidence), and the wrapper left no record. If its
+            # upstream failed, was blocked or never ran, it is what Slurm drops without a row (kill-on-invalid-dep, or a
+            # row outside the sacct window): blocked, so that retry picks it up. Anything else stays unresolved.
+            # (A pin of condition any lets the element run whatever its upstream did; an each pin concerns its own index.)
+            failed_up = sorted((p for p in run.pins.get(sub.get("token", ""), [])
+                                if p["status"] in ("failed", "blocked", "none") and p["cond"] != "any"
+                                and (p["cond"] != "each" or p["index"] == i)), key=lambda p: p["status"] == "none")
+            if (job, phys) not in sa and restart == -1 and failed_up:
+                p = failed_up[0]
+                t["state"] = "blocked"
+                what = ("has no record visible (inferred: it never ran)" if p["status"] == "none" else p["status"])
+                t["reason"] = f"upstream {p['up']} task {p['index']} {what}; never started (Slurm keeps no record of it)"
+            else:
+                t["reason"] = (f"Slurm does not know job {job}_{i} (after {settle:g} s)"
+                               + (f"; its record says {end.get('status')}" if end else ""))
 
 
 def fetch(cfg: Config, remote: Remote, names: list[str], **kw) -> tuple[dict[str, Run], dict]:

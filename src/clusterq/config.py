@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+import shutil
 import tomllib
 from pathlib import Path
 
-from .common import PROJECT_KEYS, REQUIRED_KEYS, UsageError
+from .common import PROJECT_KEYS, REQUIRED_KEYS, NotConfigured, UsageError
 
 
 # ------------------------------------------------------------------ configuration
@@ -37,13 +38,26 @@ def load_toml(p: Path) -> dict:
         raise UsageError(f"{p}: cannot read it ({e}); fix the file or rewrite it with `clusterq init --force`")
 
 
+def looks_like_slurm_node() -> bool:
+    """Evidence that this machine is a Slurm cluster node: sinfo or squeue on PATH, or a SLURM_* variable set."""
+    return bool(shutil.which("sinfo") or shutil.which("squeue") or any(k.startswith("SLURM_") for k in os.environ))
+
+
+NODE_NOTE = ("no clusterq config on this machine, and it looks like a Slurm cluster node: clusterq runs where "
+             "`clusterq init` was done (usually your own machine, which reads the cluster over ssh). "
+             "This message says nothing about your jobs")
+
+
 class Config:
     """The settings of one cluster: user config, then the project's .clusterq.toml (flags are applied by callers)."""
 
     def __init__(self, cluster_flag: str | None):
         up = config_dir() / "config.toml"
         if not up.is_file():
-            raise UsageError(f"no config at {up}: run `clusterq init --profile elsc` (or your lab's: --profile PATH)")
+            fix = "run `clusterq init --profile elsc` (or your lab's: --profile PATH)"
+            if looks_like_slurm_node():
+                raise NotConfigured(f"{NODE_NOTE}. To configure this machine anyway: {fix} (config expected at {up})")
+            raise NotConfigured(f"no config at {up}: {fix}")
         user = load_toml(up)
         pp = find_project_config(Path.cwd())
         self.project_path = pp

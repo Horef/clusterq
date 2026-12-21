@@ -269,7 +269,7 @@ For each expected index, use its latest submission and the highest restart visib
 2. Accounting `COMPLETED` requires exit `0:0` and a done end record for **done**. A failed or blocked end record keeps that outcome. Other disagreements stay pending for `settle_s` from the accounting end or, if absent, submission. Then they become **unresolved**.
 3. Out of memory and timeout count as **failed** even without records. Other recognized Slurm failures count as failed unless the wrapper recorded **blocked**.
 4. For `CANCELLED`, a covering cancellation request at or after submission means **cancelled**. Otherwise a task with no start and a failed, blocked or absent pinned upstream result is blocked. Other cancellations count as failures.
-5. With no accounting state, a covering cancellation request also counts as cancelled. Remaining missing or unrecognized states settle from the later of submission and recorded end, then become unresolved. A query error interrupts the read.
+5. With no accounting state, a covering cancellation request also counts as cancelled. Remaining missing or unrecognized states settle from the later of submission and recorded end, then become unresolved, except a task with no accounting row of any kind and no wrapper record whose pinned upstream failed, was blocked or never ran (a pin of condition `any` does not count; an `each` pin counts for its own index): Slurm drops such an element without an accounting row, so it is **blocked**. A query error interrupts the read.
 
 A run finishes when every expected task is terminal. Ordinary retry selects failed, blocked and cancelled tasks. Unresolved tasks require investigation.
 

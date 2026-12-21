@@ -27,6 +27,10 @@ class UsageError(Exception):
     """Bad usage, bad config or a state that refuses the action (exit 1)."""
 
 
+class NotConfigured(UsageError):
+    """No clusterq config on this machine (exit 8, distinct from every state code): "not asked", never "nothing to report"."""
+
+
 class Unreachable(Exception):
     """ssh could not reach the cluster, a Slurm tool failed there, or the answer was lost (exit 2)."""
 

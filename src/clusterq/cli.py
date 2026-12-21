@@ -32,7 +32,8 @@ lost (the action may have happened: check before repeating it); 3 (status --chec
 or cancelled and nothing is in flight; 4 watch --timeout reached; 5 (status --check) tasks still in flight;
 6 (status --check, watch) a task stayed unresolved (Slurm and the records disagree past settle_s).
 7 (status --check, watch) finished, nothing failed, but some tasks of an adopted run are only completed (exit 0
-per Slurm, no done files named to verify them)."""
+per Slurm, no done files named to verify them); 8 any command: no clusterq config on this machine (nothing was asked of
+Slurm, so it says nothing about any job)."""
 
 from __future__ import annotations
 
@@ -58,6 +59,7 @@ from .common import (
     NAME_RE,
     ORDER,
     SPEC_FORMAT,
+    NotConfigured,
     Unreachable,
     UsageError,
     compress_indices,
@@ -71,7 +73,14 @@ from .common import (
     warn,
     write_atomic,
 )
-from .config import Config, cache_dir, config_dir, load_toml, profiles_dir
+from .config import (
+    Config,
+    cache_dir,
+    config_dir,
+    load_toml,
+    looks_like_slurm_node,
+    profiles_dir,
+)
 from .lanes import (
     Allocator,
     Policy,
@@ -772,6 +781,9 @@ def cmd_init(args) -> int:
     shutil.copyfile(src, dst)
     print(f"wrote {dst} from {src}\nnext: check `host` there (your ssh alias for the cluster), set mail_user for --mail, "
           "then run `clusterq doctor`")
+    if looks_like_slurm_node():
+        warn("note: this machine looks like a Slurm cluster node. clusterq normally runs on your own machine (host = your ssh "
+             "alias for the cluster); on a node set `host = \"local\"` in the config you just wrote")
     return 0
 
 
@@ -824,7 +836,12 @@ echo "@@END"
 
 # ------------------------------------------------------------------ main
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="clusterq", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="clusterq", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog="Exit codes: 0 ok; 1 usage or state error; 2 cluster unreachable or answer lost; "
+                                        "3 failed (status --check, watch);\n4 watch timeout; 5 in flight; 6 unresolved; "
+                                        "7 adopted tasks only completed;\n8 no clusterq config on this machine "
+                                        "(nothing was asked of Slurm: says nothing about any job).")
     ap.add_argument("--cluster", help="a cluster of the config (default: the project's, then default_cluster)")
     ap.add_argument("--version", action="version", version=f"clusterq {version()}")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -876,7 +893,7 @@ def main(argv=None) -> int:
     p.add_argument("runs", nargs="*")
     p.add_argument("--all", action="store_true", help="with no runs named: also finished ones")
     p.add_argument("--json", action="store_true")
-    p.add_argument("--check", action="store_true", help="exit 0 all done, 3 failures, 5 in flight, 6 unresolved")
+    p.add_argument("--check", action="store_true", help="exit 0 all done, 3 failures, 5 in flight, 6 unresolved (8: no config on this machine)")
     p.set_defaults(fn=cmd_status)
 
     p = sub.add_parser("watch", help="poll until every run has finished; status file and Herdr messages")
@@ -982,6 +999,9 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     try:
         return args.fn(args)
+    except NotConfigured as e:
+        warn(str(e))
+        return 8
     except UsageError as e:
         warn(str(e))
         return 1
