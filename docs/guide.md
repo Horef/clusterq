@@ -241,6 +241,37 @@ qos = "mylab-qos"
 qos = "elsc-qos"
 ```
 
+## Not pushing other people off a node
+
+Many clusters let a lab's normal QOS **preempt** jobs that run under a killable QOS: when your job needs the room, Slurm requeues or cancels theirs, without asking them and without telling you. One job that asks for a whole node can push off every such job on it.
+
+clusterq reads this from Slurm itself (which QOS preempts which, your default QOS, the partitions, what is idle, what runs) on every `submit`, `retry`, `chain submit` and `chain retry`:
+
+**A request for whole nodes under a QOS that can push others off is refused.** That is `--exclusive` (also inside `--slurm-arg`, or `SBATCH_EXCLUSIVE` set in your shell on the cluster), a memory request of 0 (`--mem 0`: all of a node's memory, also in a chain stage) or a partition that gives every job its whole nodes. The message names the QOS and the ways out:
+
+```
+clusterq: not submitted: this job asks for whole nodes (--exclusive from --slurm-arg), and its QOS gpu-qos may push other people's running jobs off them (it preempts killable-qos: Slurm requeues or cancels such jobs without asking their owners). It happens when the job starts, which may be hours from now: an idle cluster now says nothing. Ways out:
+  - run it under a QOS that pushes nobody off: add --qos killable-qos (it then waits for free nodes; others may push it off in turn, so declare requeue restart or resumable if the command can take that)
+  - ask for the cores, memory and GPUs it needs instead of whole nodes
+  - if pushing others off is what you mean: --may-displace (recorded with the run)
+```
+
+- The QOS in the first way out is one your account has there that preempts nothing. Such a job waits for free nodes. Since others may preempt it, submit it with `--requeue restart` or `--requeue resumable` if your command can take that.
+- `--may-displace` is kept in the run's folder: `status` says the run has it, and a `retry` of the run keeps it. It works on `submit`, `retry`, `chain submit` and `chain retry` (`may_displace=True` in the Python API).
+- The refusal does not depend on who is on the nodes now. The job may start hours later, when somebody else is.
+
+**Any other job that could push someone off gets one note**, only when the partition has no free room for all its tasks at that moment:
+
+```
+clusterq: note: gpu.q has free room for 0 of 4 task(s) now and QOS gpu-qos preempts killable-qos: 3 running job(s) of others on its nodes are such jobs, and Slurm may requeue or cancel some to start this
+```
+
+The note is a look at the queue at submission, nothing more. A job without a note can still push others off if it starts later, and one with a note may not. To push nobody off whatever happens, use a QOS that preempts nothing.
+
+**After a run ended**, `status` may add `others preempted at its start: ...`: jobs of other people that accounting shows as preempted on your run's nodes just before your tasks started there. Slurm records no link between the two, so this is matched by node and time, within the cluster's own `KillWait`, grace time and start timeout. It is asked once per run and kept on your computer (not under `status --all` without run names). Nothing is shown where the cluster hides other users' jobs (`PrivateData`).
+
+What this does not cover: `#SBATCH` lines in your own script are not read (clusterq runs your command with `bash`, so they never reach Slurm); `sbatch` or `srun` called *by* your job is yours; jobs submitted without clusterq are not checked. With `--dry-run` nothing is asked of the cluster, so nothing is checked.
+
 ## A lab's own profile
 
 A lab can hand its members one profile with its policy, so nobody edits theirs by hand. [`profiles/examples/ss-labs.toml`](../src/clusterq/profiles/examples/ss-labs.toml) is one lab's: lines marked `lab:` are its choices.
@@ -259,7 +290,7 @@ A lab can hand its members one profile with its policy, so nobody edits theirs b
 |---|---|
 | `init` | Write `~/.config/clusterq/config.toml` from a profile. `clusterq init --profile elsc` |
 | `doctor` | Check ssh, Slurm tools, a writable root and its mode, partitions and your own partitions (and why). `clusterq doctor` |
-| `submit` | Submit a command or an array. `clusterq submit --name train --cwd '~/code/my-project' --each runs.txt --mem 8G --time 2h --done 'out/{task}/result.json' -- python train.py {item}` |
+| `submit` | Submit a command or an array. `clusterq submit --name train --cwd '~/code/my-project' --each runs.txt --mem 8G --time 2h --done 'out/{task}/result.json' -- python train.py {item}` (refuses a whole-node request that could [push others off](#not-pushing-other-people-off-a-node)) |
 | `status` | Per-run counts and each failed task's reason. `clusterq status train` (`--check` for an exit code, `--json` for scripts, `--all` includes finished runs) |
 | `watch` | Poll in the foreground until the runs end; writes status files and notifies. `clusterq watch train` or `clusterq watch --all-active` |
 | `logs` | Tail of a task's log. `clusterq logs train --failed` or `clusterq logs train --task 3 --lines 100` |
@@ -279,6 +310,7 @@ A lab can hand its members one profile with its policy, so nobody edits theirs b
 - `--max-running K` limits how many tasks run at once. Please use it for large arrays: the cluster is shared.
 - `--kind K` groups related runs: once a run of that kind has finished, `submit --kind K` without `--mem`/`--time` takes them from the measured values, and a request below a measured peak is warned about.
 - `--mail` asks Slurm to mail `mail_user` when the job ends (see Notifications).
+- `--may-displace` allows a whole-node request under a QOS that can push other people's running jobs off their nodes, and records that with the run ([why](#not-pushing-other-people-off-a-node)).
 - `--replace` re-uses a run name whose tasks are all finished. `--setup`, `--env`, `--slurm-arg` add a shell line, an environment variable or a raw sbatch option. No flags are reserved. Duplicates can override generated values or be rejected. Avoid conflicts with identity, comment, output, export, placement, dependencies, resources and requeue flags.
 
 ### Chains of stages
@@ -414,6 +446,7 @@ A watcher is a long-running command: start it in a second terminal, `tmux` or th
 
 - **Offline:** the [pytest suite](../tests/) runs the real tool against a fake `sbatch`/`squeue`/`sacct`/`scancel`/`scontrol`/`sinfo`/`sacctmgr`/`ssh` (`tests/fakeslurm.py`): arrays, done-file freshness, quoting, chains, OOM and timeout, lost replies, locks, reconcile, notifications, mail flags, own partitions from associations, config errors.
 - **On ELSC (2026-12-10):** doctor, an array with one failing task, `watch`, `--after RUN:each` with a blocked task, `logs --failed`, `usage`. Chains, adopt and lanes were used on ELSC (with a pinned lab profile).
+- **Displacement check:** the refusal, the note and the look back are tested against the fake Slurm; the reads and the look back were also run read-only on ELSC (2026-12-30). No test submission on the real cluster.
 - **Not tested on the real cluster yet:** mail delivery, own partitions derived from associations for a user other than the author, requeue (`SLURM_RESTART_COUNT`), how long `sacct` lags behind a job's end (`settle_s = 300` is a guess), and ssh `ControlMaster` with your own ssh config. Report what you see.
 
 See the [design](design.md), especially the [wrapper](design.md#12-the-wrapper) and [task states](design.md#13-deciding-a-tasks-state).

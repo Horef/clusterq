@@ -24,6 +24,7 @@ from .common import (
     version,
 )
 from .config import Config
+from .displace import guard_chain
 from .lanes import Allocator, Lane, Policy, TaskSpec, restrict, sbatch_args
 from .lanes import derive as derive_lanes
 from .scripts import RECORD_SH, cmd_sh, job_sh
@@ -202,7 +203,7 @@ def _chunks(idx: list[int], m: int | None) -> list[tuple[list[int], int]]:
     return [(c, 0 if max(c) < m else c[0]) for c in out]
 
 
-def plan(cfg: Config, chain: dict, snap, *, plan_max_age_s: float) -> dict:
+def plan(cfg: Config, chain: dict, snap, *, plan_max_age_s: float, may_displace: bool = False) -> dict:
     """The physical plan of `chain` against one snapshot (pure). Placement over lanes with one Allocator, so the
     submission budgets are checked for the whole chain before anything is submitted (Astra 7)."""
     pol = Policy.from_config(cfg.c)
@@ -286,9 +287,10 @@ def plan(cfg: Config, chain: dict, snap, *, plan_max_age_s: float) -> dict:
         runs[run] = {"stage": key, "indices": st["indices"], "cmd": st["cmd"], "receipt": st["receipt"], "requeue": st["requeue"],
                      "resources": st["resources"], "env": st["env"], "setup": st["setup"], "max_running": st["max_running"],
                      "after": st["after"], "lanes": _lanes_record(st["lanes"])}
+    notes = guard_chain(snap, chain["name"], subs, {r: v["resources"] for r, v in runs.items()}, may_displace)
     for s in subs:
         s["token"] = _secrets.token_hex(8)
-    return {"plan_format": PLAN_FORMAT, "chain": chain["name"], "cwd": chain["cwd"], "cluster": cfg.name,
+    return {"notes": notes, "plan_format": PLAN_FORMAT, "chain": chain["name"], "cwd": chain["cwd"], "cluster": cfg.name,
             "created": _time.strftime("%Y-%m-%d %H:%M:%S"), "clusterq": version(), "snapshot": snap.id,
             "snapshot_now": snap.now, "plan_max_age_s": plan_max_age_s, "runs": runs, "subs": subs}
 
@@ -413,6 +415,8 @@ def _sub_lines(p: dict, s: dict, known: dict, subs: dict) -> list[str]:
     L += [f'R="$ROOT/runs/{run}"', *_dep_lines(s, known, subs),
           f'[ -f "$R/subs/{tok}.intent" ] && {{ echo "submission {tok} has an intent: `clusterq chain reconcile {p["chain"]}`" >&2; exit 17; }}',
           f'echo "{att} {compress_indices(s["indices"])} $(date +%s) {s["offset"]}" > "$R/subs/{tok}.intent" || exit 31']
+    if s.get("may_displace"):
+        L.append(f'echo "$(date +%s) {tok}" >> "$R/may_displace" || exit 31')
     if s["pins"]:
         L.append(f': > "$R/pins/{tok}.tmp"')
         for cond, up, i, k in s["pins"]:
@@ -587,7 +591,7 @@ def _retry_lanes(cfg: Config, p: dict, run: str, derived) -> list:
 
 
 def retry_plan(cfg: Config, p: dict, runs: dict, snap, stage: str, *, tasks: list[int] | None = None, force: bool = False,
-               res: dict | None = None, plan_max_age_s: float) -> dict | None:
+               res: dict | None = None, plan_max_age_s: float, may_displace: bool = False) -> dict | None:
     """The retry of `stage` in chain plan `p` (merged, with earlier retries) against the runs' present states and a fresh
     snapshot (pure). None when nothing is to retry. `res` overrides the retried tasks' cpus, mem or time."""
     order = list(p["runs"])
@@ -747,6 +751,8 @@ def retry_plan(cfg: Config, p: dict, runs: dict, snap, stage: str, *, tasks: lis
             s["deps"], s["pins"] = deps, pins
         subs += mine
     repins = _repins(p, runs, R, held_new, pending, notes)
+    notes += guard_chain(snap, p["chain"], subs, {r: p["runs"][r]["resources"] for r in R},
+                         may_displace or {r for r in R if runs[r].may_displace})
     for s in subs:
         s["token"] = _secrets.token_hex(8)
     n = max(p.get("retries") or [0]) + 1

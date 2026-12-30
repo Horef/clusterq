@@ -148,7 +148,7 @@ def sbatch_line(cfg: Config, name: str, res: dict, indices: list[int], max_runni
 
 def submit_script(cfg: Config, name: str, files: dict[str, str], sbatch: str, attempt: int, indices: list[int],
                   res: dict, token: str, pins: list[tuple], new_run: bool, expect_rev: str | None,
-                  rev_cwd: str | None, replace: bool) -> str:
+                  rev_cwd: str | None, replace: bool, may_displace: bool = False) -> str:
     """One locked mutation: (create the run,) write the intent and pins, sbatch, record the job (docs/design.md section 11)."""
     L = ["set -u", f"ROOT={rq(cfg.root)}", f'R="$ROOT/runs/{name}"', 'mkdir -p "$ROOT/runs" || exit 14']
     if new_run:
@@ -175,6 +175,8 @@ def submit_script(cfg: Config, name: str, files: dict[str, str], sbatch: str, at
               '[ -f "$R/subs/$t.job" ] || { echo "an earlier submission ($t) has no recorded job: clusterq reconcile '
               f'{name}" >&2; exit 17; }}; done']
     L.append(heredoc(f'"$R/pins/{token}"', "".join(" ".join(map(str, p)) + "\n" for p in pins)) if pins else "")
+    if may_displace:       # the person's --may-displace, kept with the run: a retry inherits it, status says it
+        L.append(f'echo "$(date +%s) {token}" >> "$R/may_displace" || exit 31')
     L += [f'echo "{attempt} {compress_indices(indices)} $(date +%s)" > "$R/subs/{token}.intent" || exit 31',
           f"out=$({sbatch})", "rc=$?",
           f'if [ $rc -ne 0 ]; then echo "sbatch failed ($rc): $out" >&2; rm -f "$R/subs/{token}.intent"; exit 20; fi',

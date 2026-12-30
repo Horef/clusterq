@@ -30,6 +30,7 @@ from .slurm import (
     SQUEUE_FMT,
     slurm_tables,
 )
+from .snapshot import READ_SCRIPT
 from .transport import Remote, rq
 
 # ------------------------------------------------------------------ reading state
@@ -47,7 +48,8 @@ DONEF_SH = r"""  if [ -f "@D@/elements" ] && [ -s "@D@/done" ]; then echo "@@DON
   fi"""
 
 
-def fetch_script(cfg: Config, runs: list[str], kinds=(), rev_cwd: str | None = None, exists_only=()) -> str:
+def fetch_script(cfg: Config, runs: list[str], kinds=(), rev_cwd: str | None = None, exists_only=(),
+                 cluster_state: bool = False) -> str:
     L = ["set -u", f"ROOT={rq(cfg.root)}", "ids=''", "since=''",
          'cqm() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }']
     for r in runs:
@@ -60,6 +62,7 @@ def fetch_script(cfg: Config, runs: list[str], kinds=(), rev_cwd: str | None = N
               f'{{ [ -f "{d}/subs/$t.job" ] && awk -F"\\t" -v t="$t" \'$6 == t {{ f = 1 }} END {{ exit !f }}\' "{d}/submissions.tsv"; }} '
               f'|| echo "$t $(cat "$f")"; done',
               f'  echo "@@CANCEL"; cat "{d}/cancelled" 2>/dev/null',
+              f'  echo "@@DISPLACE"; cat "{d}/may_displace" 2>/dev/null',
               f'  echo "@@USAGE"; [ -f "{d}/usage.json" ] && echo recorded',
               f'  for j in $(cut -f1 "{d}/submissions.tsv" 2>/dev/null); do ids="$ids${{ids:+,}}$j"; done',
               f'  s=$(head -n1 "{d}/submissions.tsv" 2>/dev/null | cut -f4)',
@@ -94,6 +97,8 @@ def fetch_script(cfg: Config, runs: list[str], kinds=(), rev_cwd: str | None = N
               f'echo "$t $c $u $i $j $s"; done < "$f"; done',
               DONEF_SH.replace("@D@", d),
               'fi']
+    if cluster_state:        # the whole snapshot in the same call, its markers as ## so this answer's stay apart
+        L += ['echo "@@SNAPSHOT"', "(", READ_SCRIPT.replace("@@", "##"), ")"]
     L.append('echo "@@END"')
     return "\n".join(L) + "\n"
 
@@ -114,6 +119,8 @@ class Run:
         self.tasks: dict[int, dict] = {}
         self.donef: dict[tuple[int, int], float | None] = {}   # adopted: (element, pattern) -> newest fresh-candidate mtime
         self.nocwd = False
+        self.may_displace = False             # some submission of it was given --may-displace
+        self.preempted: str | None = None     # after it ended: others' jobs preempted at its start (`status` asks once)
 
     @property
     def adopted(self) -> bool:
@@ -217,6 +224,8 @@ def parse_fetch(out: str) -> tuple[dict[str, Run], dict]:
             if len(f) == 6:
                 cur.pins.setdefault(f[0], []).append({"cond": f[1], "up": f[2], "index": int(f[3]), "job": f[4],
                                                       "status": f[5]})
+        elif section == "DISPLACE":
+            cur.may_displace = True
         elif section == "CANCEL":
             f = line.split()
             if len(f) >= 2:
@@ -239,6 +248,8 @@ def parse_fetch(out: str) -> tuple[dict[str, Run], dict]:
             extra["squeue"].append(line)
         elif section == "SACCT":
             extra["sacct"].append(line)
+        elif section == "SNAPSHOT":
+            extra.setdefault("snapshot", []).append("@@" + line[2:] if line.startswith("##") else line)
     return runs, extra
 
 
@@ -452,6 +463,10 @@ def render(r: Run, cfg: Config, detail: int = 10) -> str:
         if part:
             out.append(f"  jobs {','.join(sorted(part, key=int))}: observed only, total unknown (accounting lists none of their "
                        "elements): this run never counts as all done")
+    if r.may_displace:
+        out.append("  submitted with --may-displace: allowed to push other people's running jobs off their nodes")
+    if r.preempted:
+        out.append("  " + r.preempted)
     if r.intents:
         out.append(f"  submission without a recorded job (token {', '.join(r.intents)}): `clusterq reconcile {r.name}`")
     bad = [t for t in r.tasks.values() if t["state"] in ("failed", "blocked", "unresolved")]
@@ -498,13 +513,32 @@ def run_json(r: Run) -> dict:
     keys = ("index", "aidx", "state", "reason", "job", "attempt", "restart", "slurm", "maxrss_mb", "elapsed_s", "node", "rev", "element")   # aidx: Slurm's array index (task - offset)
     return {"name": r.name, "adopted": r.adopted, "counts": r.counts(), "finished": r.finished(), "n": len(r.indices),
             "tasks": [{k: t.get(k) for k in keys} for t in r.tasks.values()], "kind": r.spec.get("kind"),
-            "deps": r.spec.get("deps", []), "submitted": r.spec.get("created"), "intents": r.intents}
+            "deps": r.spec.get("deps", []), "submitted": r.spec.get("created"), "intents": r.intents,
+            "may_displace": r.may_displace, "preempted_at_start": r.preempted}
+
+
+def preempted_cache(cfg: Config, r: Run):
+    """Where `status` keeps its one look back at an ended run."""
+    return cache_dir() / cfg.name / f"{r.name}.preempted"
+
+
+def recall_preempted(cfg: Config, r: Run) -> bool:
+    """Set r.preempted from that file when it was asked for these same jobs; False: not asked yet."""
+    try:
+        got = json.loads(preempted_cache(cfg, r).read_text())
+    except (OSError, ValueError):
+        return False
+    if got.get("jobs") != sorted({t["job"] for t in r.tasks.values() if t["job"]}):
+        return False
+    r.preempted = got.get("line")
+    return True
 
 
 def cache_runs(cfg: Config, runs: list[Run], note: str = "") -> None:
     d = cache_dir() / cfg.name
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     for r in runs:
+        recall_preempted(cfg, r)
         write_atomic(d / f"{r.name}.json", json.dumps(run_json(r) | {"checked": now, "cluster": cfg.name}, indent=1))
         write_atomic(d / f"{r.name}.status.md",
                      f"# {r.name} on {cfg.name}\n\nChecked {now}. {note}\n\n```\n{render(r, cfg, 50)}\n```\n")

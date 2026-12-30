@@ -34,8 +34,10 @@ class Client:
     def snapshot(self, path: str | Path | None = None) -> S.Snapshot:
         return S.parse(Path(path).expanduser().read_text()) if path else S.read(self.remote)
 
-    def plan(self, chain: dict, snap: S.Snapshot) -> dict:
-        return C.plan(self.cfg, C.load_chain(chain), snap, plan_max_age_s=self._age())
+    def plan(self, chain: dict, snap: S.Snapshot, *, may_displace: bool = False) -> dict:
+        """Refuses a stage that would take whole nodes from others' running jobs, unless `may_displace` (recorded with
+        the runs); p["notes"] says when a lane has no free room now and others' jobs may be pushed off."""
+        return C.plan(self.cfg, C.load_chain(chain), snap, plan_max_age_s=self._age(), may_displace=may_displace)
 
     def submit(self, plan: dict) -> dict:
         return C.run_chain_script(self.remote, C.submit_script(self.cfg, plan), plan["chain"])
@@ -49,7 +51,8 @@ class Client:
         return {"plan": p, "state": state}
 
     def chain_retry(self, name: str, stage: str, *, tasks: list[int] | None = None, force: bool = False,
-                    res: dict | None = None, snapshot: str | Path | None = None, dry_run: bool = False) -> dict:
+                    res: dict | None = None, snapshot: str | Path | None = None, dry_run: bool = False,
+                    may_displace: bool = False) -> dict:
         """Retry a chain's stage (chain.retry_plan): {"plan": the retry plan or None, "jobs": {sub: job}, "repins": [...]}."""
         p, state = C.read_chain_state(self.cfg, self.remote, name)
         half = [s["k"] for s in p["subs"] if not (state[s["k"]].get("job") and state[s["k"]].get("in_tsv"))]
@@ -58,7 +61,7 @@ class Client:
                              "(and --resume) before a retry")
         runs, _ = fetch(self.cfg, self.remote, list(p["runs"]))
         rp = C.retry_plan(self.cfg, p, runs, self.snapshot(snapshot), stage, tasks=tasks, force=force, res=res,
-                          plan_max_age_s=self._age())
+                          plan_max_age_s=self._age(), may_displace=may_displace)
         if rp is None or dry_run:
             return {"plan": rp, "jobs": {}, "repins": []}
         jobs, repins = C.run_retry_script(self.remote, C.retry_script(self.cfg, p, rp), name)

@@ -229,12 +229,13 @@ def parse_qos(text: str) -> dict:
 
 
 def parse_assoc(text: str) -> list[dict]:
-    """``sacctmgr -nP show assoc user=$USER format=Cluster,Account,Partition,QOS``: partition "" = any partition."""
+    """``sacctmgr -nP show assoc user=$USER format=Cluster,Account,Partition,QOS,DefaultQOS``: partition "" = any
+    partition (DefaultQOS "": none set, or an older saved snapshot without the column)."""
     out = []
     for line in text.splitlines():
         if line.strip():
-            c, a, p, q = (line.split("|") + [""] * 4)[:4]
-            out.append({"cluster": c, "account": a, "partition": p, "qos": [x for x in q.split(",") if x]})
+            c, a, p, q, d = (line.split("|") + [""] * 5)[:5]
+            out.append({"cluster": c, "account": a, "partition": p, "qos": [x for x in q.split(",") if x], "default_qos": d.strip()})
     return out
 
 
@@ -279,7 +280,8 @@ def billing_weights(s: str) -> dict:
 
 
 def parse_partitions(text: str) -> dict:
-    """``scontrol show partition -o``: per partition its state, access lists, partition QOS, preempt mode, MaxTime and billing weights."""
+    """``scontrol show partition -o``: per partition its state, access lists, partition QOS, preempt mode, MaxTime, billing weights,
+    whether it is the default partition and whether a job there gets its whole nodes."""
     out = {}
     for line in text.splitlines():
         if not line.startswith("PartitionName="):
@@ -290,7 +292,9 @@ def parse_partitions(text: str) -> dict:
             "state": kv.get("State", ""), "allow_accounts": lst("AllowAccounts"), "deny_accounts": lst("DenyAccounts"),
             "allow_qos": lst("AllowQos"), "deny_qos": lst("DenyQos"), "allow_groups": lst("AllowGroups"),
             "qos": None if kv.get("QoS") in (None, "N/A", "(null)") else kv["QoS"], "preempt_mode": kv.get("PreemptMode", "").lower(),
-            "max_time_s": parse_duration_s(kv.get("MaxTime")), "weights": billing_weights(kv.get("TRESBillingWeights", ""))}
+            "max_time_s": parse_duration_s(kv.get("MaxTime")), "weights": billing_weights(kv.get("TRESBillingWeights", "")),
+            "default": kv.get("Default") == "YES",
+            "whole_nodes": kv.get("OverSubscribe", "").upper().startswith("EXCLUSIVE") or kv.get("ExclusiveUser") == "YES"}
     return out
 
 

@@ -17,6 +17,7 @@ from .slurm import (
     SINFO_FIELDS,
     SQUEUE_LANE_FIELDS,
     Node,
+    expand_hosts,
     parse_assoc,
     parse_config,
     parse_jobs,
@@ -35,11 +36,14 @@ echo "@@NOW $(date +%s)"
 echo "@@GROUPS $(id -Gn 2>/dev/null)"
 echo "@@SINFO"; sinfo -h -N -O '{",".join(f"{f}:0|" for f in SINFO_FIELDS)}' || echo "@@ERR sinfo exit $?"
 echo "@@QOS"; sacctmgr -nP show qos format=Name,Preempt,PreemptMode,MaxTRESPU,MaxJobsPU,MaxSubmitPU || echo "@@ERR sacctmgr qos exit $?"
-echo "@@ASSOC"; sacctmgr -nP show assoc user="$USER" format=Cluster,Account,Partition,QOS || echo "@@ERR sacctmgr assoc exit $?"
+echo "@@ASSOC"; sacctmgr -nP show assoc user="$USER" format=Cluster,Account,Partition,QOS,DefaultQOS || echo "@@ERR sacctmgr assoc exit $?"
 echo "@@SQUEUE"; squeue -h -r -u "$USER" -O '{",".join(f"{f}:0|" for f in SQUEUE_LANE_FIELDS)}' || echo "@@ERR squeue exit $?"
 echo "@@PART"; scontrol show partition -o || echo "@@ERR scontrol partition exit $?"
-echo "@@CONFIG"; scontrol show config | grep -E '^(PriorityFlags|PreemptType|PreemptMode|JobRequeue|MaxArraySize|MaxJobCount|ClusterName) ' || echo "@@ERR scontrol config exit $?"
+echo "@@CONFIG"; scontrol show config | grep -E '^(PriorityFlags|PreemptType|PreemptMode|PrivateData|DefMemPerCPU|DefMemPerNode|JobRequeue|MaxArraySize|MaxJobCount|ClusterName) ' || echo "@@ERR scontrol config exit $?"
 echo "@@RES"; scontrol show reservation -o 2>&1 || true
+echo "@@USER"; sacctmgr -nP show user "$USER" format=DefaultAccount 2>/dev/null || true
+echo "@@RUNNING"; if r=$(squeue -h -t R -o '%u|%q|%N'); then printf '%s\\n' "$r" | awk -F'|' -v me="$USER" 'NF >= 3 {{print ($1 == me ? "me" : "other") "|" $2 "|" $3}}'; else echo "@@NORUNNING"; fi
+echo "@@ENV"; env | grep -E '^SBATCH_(PARTITION|QOS|ACCOUNT|CONSTRAINT|EXCLUSIVE|MEM_PER_NODE|MEM_PER_CPU|GRES|GPUS)=' || true
 echo "@@END"
 """
 
@@ -47,7 +51,9 @@ echo "@@END"
 @dataclass
 class Snapshot:
     """What the cluster said at `now` (its epoch): nodes, QOS limits, the user's associations and elements, partitions,
-    scheduler settings, reservations; `text` is the raw answer."""
+    scheduler settings, reservations; `text` is the raw answer. For the displacement check (displace.py): the user's
+    default account, everyone's running jobs as ("me" | "other", QOS, nodes) with no user names (None: not listed),
+    and the SBATCH_* variables of the shell that would call sbatch (only the ones that check reads)."""
 
     now: float
     groups: list
@@ -59,6 +65,9 @@ class Snapshot:
     config: dict
     reservations: list
     text: str = field(repr=False, default="")
+    default_account: str = ""
+    running: list | None = None
+    env: dict = field(default_factory=dict)
 
     @property
     def id(self) -> str:
@@ -109,7 +118,16 @@ def parse(text: str) -> Snapshot:
     return Snapshot(now=float(head["NOW"]), groups=head.get("GROUPS", "").split(), nodes=parse_sinfo(j("SINFO")),
                     qos=parse_qos(j("QOS")), assoc=parse_assoc(j("ASSOC")), jobs=parse_jobs(j("SQUEUE")),
                     partitions=parse_partitions(j("PART")), config=parse_config(j("CONFIG")),
-                    reservations=parse_reservations(j("RES")), text=text)
+                    reservations=parse_reservations(j("RES")), text=text,
+                    default_account="".join(sec.get("USER", [])).strip(),
+                    running=_running(sec), env=dict(x.split("=", 1) for x in sec.get("ENV", []) if "=" in x))
+
+
+def _running(sec: dict) -> list | None:
+    """The running jobs' rows; None when the list was not read (a failed squeue, or a snapshot saved before 0.5)."""
+    if "RUNNING" not in sec or "NORUNNING" in sec:
+        return None
+    return [(f[0], f[1], expand_hosts(f[2])) for f in (x.split("|") for x in sec["RUNNING"]) if len(f) == 3]
 
 
 def read(remote) -> Snapshot:

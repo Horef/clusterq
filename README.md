@@ -80,6 +80,8 @@ clusterq usage first                  # how much memory and time your finished t
 
 **Make "done" mean done.** Add `--done results/out.txt`: a task then counts as done only if your program exited cleanly *and* wrote that file (non-empty, written during this run), so a job that crashed quietly is never counted as a success.
 
+**Other people's jobs.** Where Slurm lets your jobs push others' running jobs off a node, clusterq refuses a request for whole nodes (`--exclusive`, `--mem 0`) unless you say `--may-displace`, and notes when an ordinary job may do it. See [the guide](docs/guide.md#not-pushing-other-people-off-a-node).
+
 **Stop jobs:** `clusterq cancel first`. **See all your runs:** `clusterq ls`.
 
 ## Learn more

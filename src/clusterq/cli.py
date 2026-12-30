@@ -6,7 +6,7 @@ Design and rationale: docs/design.md in the repository. In short:
   sbatch, squeue, sacct, scancel, sinfo): no Python and nothing long-running there. host = "local" runs the same
   scripts with a local `bash -s` (a machine with Slurm on PATH, and the tests' fake Slurm).
 - State lives on the cluster under the cluster's `root` (default ~/.clusterq): runs/<run>/ holds spec.json, indices,
-  items.txt, cmd.sh, job.sh, done, submissions.tsv, subs/<token>.intent|.job, pins/<token>, cancelled, and
+  items.txt, cmd.sh, job.sh, done, submissions.tsv, subs/<token>.intent|.job, pins/<token>, cancelled, may_displace, and
   tasks/<i>.<job>.<restart>.start|.end: one immutable pair per execution (array index, Slurm job, requeue count).
 - A task is done only when Slurm's array element is COMPLETED with exit 0:0 AND the end record of that execution says
   done. The wrapper (job.sh) writes done only when the command exited 0 and every --done pattern names a regular,
@@ -16,6 +16,7 @@ Design and rationale: docs/design.md in the repository. In short:
   (`--comment cq:<token>`), ignore SIGHUP so a dropped ssh does not cut them short, and never resubmit blindly:
   a token without a recorded job is found again with `clusterq reconcile`.
 - Chains pin each upstream index to a concrete job; the wrapper's gate checks those pinned executions.
+- A whole-node request under a QOS that pushes others' running jobs off is refused unless --may-displace (displace.py).
 - `adopt` follows jobs another tool submitted (runs/<run>/spec.json with "adopted": true, elements, done, cwd): their
   states come from Slurm alone (plus done files when named); exit 0 without done files is `completed`, never `done`;
   clusterq never cancels, retries or chains on them.
@@ -51,7 +52,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import api, snapshot
+from . import api, displace, snapshot
 from .adopt import SINCE_RE, adopt_select, adopt_write_script
 from .chain import dependents, plan_chain
 from .common import (
@@ -106,6 +107,8 @@ from .state import (
     fetch,
     need,
     not_adopted,
+    preempted_cache,
+    recall_preempted,
     render,
     run_json,
     summary_line,
@@ -166,9 +169,13 @@ def cmd_submit(args) -> int:
         res, notes = resolve_resources(cfg, args, {})
         dep = ",".join(f"<{a}>" for a in args.after)
         notes.append("dry run: nothing was checked on the cluster (cwd, revision, upstream runs, name, kind)")
+        whole = displace.whole_reasons(None, displace.request_of_submit(res, args.slurm_arg))
+        if whole:
+            notes.append(f"dry run: this asks for whole nodes ({'; '.join(whole)}); the real submit refuses it where the QOS "
+                         "can push other people's jobs off, unless --may-displace")
     else:
         runs, extra = fetch(cfg, remote, after_runs + [name], kinds=[args.kind] if args.kind else [],
-                            rev_cwd=cwd, exists_only=[name])
+                            rev_cwd=cwd, exists_only=[name], cluster_state=True)
         res, notes = resolve_resources(cfg, args, extra["kinds"])
         dep, deps, pins = plan_chain(cfg, args.after, runs, indices)
         rev = extra["rev"]
@@ -185,6 +192,8 @@ def cmd_submit(args) -> int:
             notes.append("WARNING: " + msg + " (`git pull` there, or --same-rev to refuse)")
         elif args.same_rev and not (local_rev and remote_rev):
             raise UsageError("--same-rev: needs a git repo both here and at --cwd on the cluster")
+        notes += displace.guard("\n".join(extra.get("snapshot", [])), res, args.slurm_arg,
+                                min(len(indices), args.max_running or len(indices)), args.may_displace)
         if name in extra["exists"]:
             if not args.replace:
                 raise UsageError(f"run {name} exists on {cfg.name}; pick another --name, or --replace (only when none of its tasks is in flight)")
@@ -219,7 +228,7 @@ def cmd_submit(args) -> int:
         print(f"\n# ---- job.sh\n{files['job.sh']}", end="")
         return 0
     job = run_submit(remote, submit_script(cfg, name, files, sb, 1, indices, res, token, pins, True,
-                                           local_rev if args.same_rev else None, cwd, args.replace), name)
+                                           local_rev if args.same_rev else None, cwd, args.replace, args.may_displace), name)
     print(f"submitted {name}: job {job}, {len(indices)} task(s) on {cfg.name}" + (f", after {dep}" if dep else ""))
     print(f"  check: clusterq status {name}    follow: clusterq watch {name}    logs: clusterq logs {name}")
     return 0
@@ -237,9 +246,35 @@ def cmd_status(args) -> int:
     for r in sel:
         if r.finished() and not r.usage_recorded:
             record_usage(cfg, remote, r, extra["sa"])
+    if args.runs or not args.all:       # not for every old run under --all: one accounting query each, on the login node
+        look_back(cfg, remote, sel)
     cache_runs(cfg, sel)
     print(json.dumps([run_json(r) for r in sel], indent=1) if args.json else "\n".join(render(r, cfg) for r in sel))
     return verdict(sel) if args.check else 0
+
+
+def look_back(cfg: Config, remote: Remote, sel: list) -> None:
+    """For ended runs not asked about yet: others' jobs preempted on their nodes as their tasks started (one read for
+    all of them, the answer kept locally). A failed read says so and is asked again next time."""
+    ask = []
+    for r in sel:
+        jobs = sorted({t["job"] for t in r.tasks.values() if t["job"]}, key=int)
+        starts = [s["epoch"] for s in r.subs] or [t["start"] for t in r.tasks.values() if t.get("start")]
+        if r.finished() and jobs and starts and not recall_preempted(cfg, r):
+            ask.append((r, jobs, min(starts)))
+    if not ask:
+        return
+    try:
+        rc, out, err = remote.run(displace.history_script([(r.name, jobs, since) for r, jobs, since in ask]))
+        if rc != 0 or not out.rstrip().endswith("@@END"):
+            raise Unreachable(f"exit {rc}: {err.strip()[-300:]}")
+        got = displace.history_lines(out)
+    except (Unreachable, ValueError) as e:
+        warn(f"could not look for others' jobs preempted at these runs' starts ({e}); the states below are unaffected")
+        return
+    for r, jobs, _ in ask:
+        r.preempted = got.get(r.name)
+        write_atomic(preempted_cache(cfg, r), json.dumps({"jobs": sorted({*jobs}), "line": r.preempted}))
 
 
 def list_runs(cfg: Config, remote: Remote, active_only: bool) -> list[str]:
@@ -336,7 +371,7 @@ def cmd_retry(args) -> int:
     cfg = Config(args.cluster)
     remote = Remote(cfg)
     name = args.run
-    runs, _ = fetch(cfg, remote, [name])
+    runs, extra = fetch(cfg, remote, [name], cluster_state=True)
     r = need(runs, name, cfg)
     not_adopted(r, "retry")
     if r.spec.get("chain"):
@@ -384,7 +419,13 @@ def cmd_retry(args) -> int:
     token = secrets.token_hex(8)
     sb = sbatch_line(cfg, name, res, want, r.spec.get("max_running"), dep, attempt, token, r.spec.get("mail", False),
                      r.spec.get("slurm_args", []))
-    job = run_submit(remote, submit_script(cfg, name, {}, sb, attempt, want, res, token, pins, False, None, None, False), name)
+    allowed = args.may_displace or r.may_displace
+    throttle = r.spec.get("max_running") or len(want)
+    for n in displace.guard("\n".join(extra.get("snapshot", [])), res, r.spec.get("slurm_args", []), min(len(want), throttle),
+                            allowed):
+        warn(n)
+    job = run_submit(remote, submit_script(cfg, name, {}, sb, attempt, want, res, token, pins, False, None, None, False,
+                                           allowed), name)
     print(f"resubmitted {name} tasks {compress_indices(want)} as job {job} (attempt {attempt})" + (f", after {dep}" if dep else ""))
     downs = dependents(cfg, remote, name)
     if downs:
@@ -696,7 +737,9 @@ def cmd_chain(args) -> int:
         except (OSError, ValueError) as e:
             raise UsageError(f"{args.file}: {e}") from None
         snap = cq.snapshot(args.snapshot)
-        p = cq.plan(spec, snap)
+        p = cq.plan(spec, snap, may_displace=args.may_displace)
+        for n in p["notes"]:
+            warn(f"note: {n}")
         for s in p["subs"]:
             print(f"{s['k']:>3} {s['run']}: tasks {compress_indices(s['indices'])}"
                   + (f" (array offset {s['offset']})" if s["offset"] else "") + f" on {s['lane']} ({s['tier']}); "
@@ -725,7 +768,7 @@ def cmd_chain(args) -> int:
         res = {k: v for k, v in (("mem", args.mem and request_mem(args.mem)), ("time", args.time and request_time(args.time)),
                                  ("cpus", args.cpus)) if v}
         out = cq.chain_retry(args.name, args.stage, tasks=expand_indices(args.tasks) if args.tasks else None, force=args.force,
-                             res=res or None, snapshot=args.snapshot, dry_run=args.dry_run)
+                             res=res or None, snapshot=args.snapshot, dry_run=args.dry_run, may_displace=args.may_displace)
         rp = out["plan"]
         if rp is None:
             print(f"chain {args.name} stage {args.stage}: nothing to retry")
@@ -884,6 +927,9 @@ def main(argv=None) -> int:
     p.add_argument("--slurm-arg", action="append", default=[], help="passed to sbatch as is; repeatable")
     p.add_argument("--same-rev", action="store_true", help="refuse unless the cluster's --cwd is at this folder's git HEAD")
     p.add_argument("--replace", action="store_true", help="replace an existing run that has nothing in flight")
+    p.add_argument("--may-displace", action="store_true",
+                   help="allow a whole-node request (--exclusive, memory 0) under a QOS that pushes other people's running "
+                        "jobs off their nodes; recorded with the run")
     p.add_argument("--dry-run", action="store_true", help="print the planned scripts and sbatch line; no ssh")
     p.add_argument("--cmd", dest="cmd_str", help="the command as one shell string")
     p.add_argument("command", nargs=argparse.REMAINDER)
@@ -921,6 +967,8 @@ def main(argv=None) -> int:
     p.add_argument("-t", "--time")
     p.add_argument("-c", "--cpus", type=int)
     p.add_argument("--force", action="store_true", help="allow rerunning done or unresolved tasks named in --tasks")
+    p.add_argument("--may-displace", action="store_true",
+                   help="as for submit (a run submitted with it keeps it)")
     p.set_defaults(fn=cmd_retry)
 
     p = sub.add_parser("cancel", help="cancel a run's pending and running tasks")
@@ -973,6 +1021,9 @@ def main(argv=None) -> int:
     q.add_argument("file")
     q.add_argument("--dry-run", action="store_true", help="plan and print; submit nothing")
     q.add_argument("--snapshot", help="place from this saved cluster state (`clusterq lanes --save`) instead of reading it")
+    q.add_argument("--may-displace", action="store_true",
+                   help="allow a whole-node request (--exclusive, memory 0) under a QOS that pushes other people's running "
+                        "jobs off their nodes; recorded with the run")
     q = cs.add_parser("status", help="the chain's runs and its journal")
     q.add_argument("name")
     q.add_argument("--check", action="store_true", help="exit codes as status --check")
@@ -991,6 +1042,7 @@ def main(argv=None) -> int:
     q.add_argument("--cpus", type=int, help="a new CPU count for the retried tasks")
     q.add_argument("--dry-run", action="store_true", help="plan and print; submit nothing")
     q.add_argument("--snapshot", help="place from this saved cluster state instead of reading it")
+    q.add_argument("--may-displace", action="store_true", help="as for submit (a run submitted with it keeps it)")
     p.set_defaults(fn=cmd_chain)
 
     p = sub.add_parser("ls", help="runs under the root")

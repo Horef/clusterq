@@ -15,6 +15,11 @@ values set, output to the -o pattern. Test controls:
   $FAKESLURM_DIR/die_after_sbatch  sbatch accepts the job, then kills the submitting script (one shot)
   $FAKESLURM_DIR/hold         job ids (one per line) step never starts (they stay PENDING, reason JobHeldUser)
   scontrol update JobId=J Dependency=D   replaces a job's dependency (its pending tasks wait on D from then on)
+  $FAKESLURM_DIR/sinfo, partitions, config   the node rows, `scontrol show partition -o` and `show config` lines,
+                                              in place of the idle defaults below
+  $FAKESLURM_DIR/others       other users' running jobs as squeue shows them: 'qos|nodelist' lines
+  $FAKESLURM_DIR/preempted    other jobs accounting shows PREEMPTED: 'JobID|User|QOS|End epoch|NodeList' lines
+  $FAKESLURM_DIR/fail_snapshot   sinfo -N fails (the cluster's state cannot be read)
 A task's command may write a MaxRSS value ('2500M') to $FAKESLURM_RSS_FILE.
 """
 
@@ -81,14 +86,14 @@ def opts(argv: list[str], short: dict[str, str]) -> tuple[dict, list[str]]:
             k, eq, v = a[2:].partition("=")
             if eq:
                 o[k] = v
-            elif k in ("parsable", "kill-on-invalid-dep", "array-only", "noheader", "parsable2", "allocations", "requeue", "no-requeue"):
+            elif k in ("parsable", "kill-on-invalid-dep", "array-only", "noheader", "parsable2", "allocations", "requeue", "no-requeue", "exclusive"):
                 o[k] = "yes"
             else:
                 o[k] = argv[i + 1]
                 i += 1
         elif a.startswith("-") and len(a) >= 2 and a[1] in short:
             k = short[a[1]]
-            if k in ("noheader", "array", "parsable2", "allocations"):
+            if k in ("noheader", "array", "parsable2", "allocations", "allusers", "duplicates", "nodesep"):
                 o[k] = "yes"
             else:
                 o[k] = a[2:] if len(a) > 2 else argv[i + 1]
@@ -120,7 +125,7 @@ def sbatch(argv):
             exports[k] = v
         db["jobs"][jid] = {"name": o.get("job-name", Path(script).name), "script": script, "cwd": os.getcwd(),
                            "deps": dep, "kill": "kill-on-invalid-dep" in o, "export": exports,
-                           "out": o.get("output", "slurm-%A_%a.out"), "comment": o.get("comment", ""),
+                           "out": o.get("output", "slurm-%A_%a.out"), "comment": o.get("comment", ""), "qos": o.get("qos", ""),
                            "mem": o.get("mem", "4G"), "time": o.get("time", "01:00:00"),
                            "cpus": o.get("cpus-per-task", "1"), "submit": time.time(), "argv": argv,
                            "tasks": {str(i): {"state": "PENDING", "reason": "Priority", "restart": 0} for i in expand(arr)}}
@@ -265,7 +270,12 @@ def squeue(argv):
     """Real squeue's fields (checked on ELSC, 2026-12-18): %i "<array job>_<index>", %A a per-element job id (here
     the fake's task id), %F the array job id, %K the index, %a the ACCOUNT, %j the name, %V the submit time, %r the
     reason without parentheses."""
-    o, _ = opts(argv, {"h": "noheader", "r": "array", "u": "user", "o": "format", "j": "jobs", "t": "states"})
+    o, _ = opts(argv, {"h": "noheader", "r": "array", "u": "user", "o": "format", "O": "long", "j": "jobs", "t": "states"})
+    if "long" in o:          # the snapshot's -O read of the user's own elements: nothing the tests read from it
+        return 0
+    if "%q" in o.get("format", "") and (D / "others").exists():
+        for line in (D / "others").read_text().split():
+            print("someone|" + line)
     only = {"PD": "PENDING", "R": "RUNNING"}.get(o.get("states", ""), None)
     fmt = o.get("format", "%i|%T")
     want = set(o["jobs"].split(",")) if "jobs" in o else None
@@ -283,15 +293,24 @@ def squeue(argv):
                         "r": t.get("reason", "None") if t["state"] == "PENDING" else "None", "j": job["name"],
                         "V": fmt_ts(job["submit"]),
                         "M": fmt_dur(time.time() - t.get("start", time.time())) if t["state"] == "RUNNING" else "0:00",
-                        "N": t.get("node", "") if t["state"] == "RUNNING" else "", "k": job["comment"], "i": f"{jid}_{i}"}
+                        "N": t.get("node", "") if t["state"] == "RUNNING" else "", "k": job["comment"], "i": f"{jid}_{i}",
+                        "u": os.environ.get("USER", ""), "q": job.get("qos", "")}
                 print(re.sub(r"%(\w)", lambda m: vals.get(m.group(1), "?"), fmt))
     return 0
 
 
 def sacct(argv):
     o, _ = opts(argv, {"n": "noheader", "P": "parsable2", "j": "jobs", "S": "starttime", "X": "allocations", "o": "format",
-                       "u": "user"})
+                       "u": "user", "a": "allusers", "D": "duplicates", "s": "state", "N": "nodelist", "E": "endtime"})
     fields = o.get("format", "JobID,State").split(",")
+    if o.get("state") == "PR":
+        ep = lambda v: time.mktime(time.strptime(v, "%Y-%m-%dT%H:%M:%S"))
+        lo, hi, nodes = ep(o["starttime"]), ep(o["endtime"]), set(o["nodelist"].split(","))
+        for line in (D / "preempted").read_text().split() if (D / "preempted").exists() else []:
+            row = dict(zip(("JobID", "User", "QOS", "End", "NodeList"), line.split("|")))
+            if row["NodeList"] in nodes and lo <= float(row["End"]) <= hi:
+                print("|".join(row[f] for f in fields))
+        return 0
     hidden = set((D / "hide_sacct").read_text().split()) if (D / "hide_sacct").exists() else set()
     stale = dict(x.split("=", 1) for x in (D / "stale_sacct").read_text().split()) if (D / "stale_sacct").exists() else {}
     want = set(o["jobs"].split(",")) if "jobs" in o else None
@@ -320,7 +339,7 @@ def sacct(argv):
                         "Timelimit": "" if is_step else job["time"], "AllocCPUS": job["cpus"],
                         "TotalCPU": fmt_dur(el * 0.5) if is_step else "00:00:00", "NodeList": t.get("node", "None assigned"),
                         "Start": fmt_ts(t.get("start")), "End": fmt_ts(t.get("end")), "Comment": job["comment"],
-                        "JobName": job["name"], "Submit": fmt_ts(job["submit"])}
+                        "JobName": job["name"], "Submit": fmt_ts(job["submit"]), "QOS": job.get("qos", "")}
                 print("|".join(str(vals.get(f, "")) for f in fields))
     return 0
 
@@ -343,8 +362,34 @@ def scancel(argv):
     return 0
 
 
+PARTITIONS = "".join(f"PartitionName={p} AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL Default={'YES' if p == 'elscn.q' else 'NO'} "
+                     "MaxTime=7-00:00:00 OverSubscribe=NO ExclusiveUser=NO PreemptMode=REQUEUE State=UP\n"
+                     for p in ("ss.q", "gpu.q", "ss.gpu", "elscn.q"))
+CONFIG = """BatchStartTimeout       = 10 sec
+DefMemPerCPU            = 3072
+KillWait                = 30 sec
+MaxArraySize            = 1001
+PreemptMode             = REQUEUE
+PreemptType             = preempt/qos
+PriorityFlags           = MAX_TRES
+PrivateData             = none
+"""
+NODES = ("fakenode1|ss.q|0/64/0/64|256000|0|(null)|gpu:0|avx|idle|\n"
+         "fakenode2|gpu.q|0/64/0/64|500000|0|gpu:rtxpro6000:8|gpu:rtxpro6000:0|avx|idle|\n"
+         "fakenode3|ss.gpu|0/64/0/64|500000|0|gpu:rtx6000ada:4|gpu:rtx6000ada:0|avx|idle|\n"
+         "fakenode4|elscn.q|0/64/0/64|256000|0|(null)|gpu:0|avx|idle|\n")
+
+
+def shown(name, default):
+    return (D / name).read_text() if (D / name).exists() else default
+
+
 def scontrol(argv):
-    """`scontrol update JobId=J Dependency=D` only (what clusterq's chain retry sends); logged to scontrol.log."""
+    """`scontrol show partition|config|reservation`, and `update JobId=J Dependency=D` (chain retry; logged)."""
+    if argv[:1] == ["show"]:
+        print({"partition": shown("partitions", PARTITIONS), "config": shown("config", CONFIG),
+               "reservation": "No reservations in the system\n"}[argv[1]], end="")
+        return 0
     D.mkdir(parents=True, exist_ok=True)
     with open(D / "scontrol.log", "a") as f:
         f.write(json.dumps(argv) + "\n")
@@ -367,6 +412,12 @@ def scontrol(argv):
 
 
 def sinfo(argv):
+    if "-O" in argv:                                             # the snapshot's node rows
+        if (D / "fail_snapshot").exists():
+            print("sinfo: error: fake failure", file=sys.stderr)
+            return 1
+        print(shown("sinfo", NODES), end="")
+        return 0
     print("ss.q*\ngpu.q\nss.gpu\nelscn.q")      # the profile's partitions (doctor); lanes tests parse snapshot text instead
     return 0
 
@@ -380,7 +431,14 @@ SACCTMGR = {
 
 
 def sacctmgr(argv):
-    """`sacctmgr -nP show qos|assoc ...` (doctor): ELSC-shaped text, or $FAKESLURM_DIR/sacctmgr_<qos|assoc> when present."""
+    """`sacctmgr -nP show qos|assoc|user ...`: ELSC-shaped text, or $FAKESLURM_DIR/sacctmgr_<qos|assoc> when present."""
+    if "user" in argv:
+        print("ss-labs")
+        return 0
+    if "format=Name,Preempt,GraceTime" in argv:
+        rows = shown("sacctmgr_qos", SACCTMGR["qos"]).splitlines()
+        print("".join(f"{x.split('|')[0]}|{x.split('|')[1]}|00:00:00\n" for x in rows), end="")
+        return 0
     what = next(a for a in argv if a in SACCTMGR)
     f = D / f"sacctmgr_{what}"
     print(f.read_text() if f.exists() else SACCTMGR[what], end="")

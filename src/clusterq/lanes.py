@@ -187,7 +187,7 @@ class Derived:
     ownership: Ownership | None = None
 
 
-def _effective_mode(snap: Snapshot, qos: str, partition: str) -> str:
+def effective_mode(snap: Snapshot, qos: str, partition: str) -> str:
     m = (snap.qos.get(qos) or {}).get("mode", "")
     if m in ("", "cluster"):
         m = (snap.partitions.get(partition) or {}).get("preempt_mode") or snap.config.get("PreemptMode", "").lower()
@@ -202,7 +202,7 @@ def killable_why_not(snap: Snapshot, owner_qos: str | None, qos: str, partition:
         return f"PreemptType {snap.config.get('PreemptType')!r} is not preempt/qos: preemption cannot be verified from QOS"
     if qos not in (snap.qos.get(owner_qos) or {}).get("preempt", []):
         return f"{owner_qos} does not list {qos} in Preempt"
-    mode = _effective_mode(snap, qos, partition)
+    mode = effective_mode(snap, qos, partition)
     if "requeue" not in mode:
         return f"{qos} on {partition} would be {mode or 'not'} preempted, not requeued"
     return None

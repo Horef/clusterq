@@ -44,6 +44,7 @@ clusterq/
   slurm.py      parsers: sinfo, sacctmgr qos/assoc, squeue -r '%F|%K|...', sacct (epoch times), scontrol partition/config
   snapshot.py   Snapshot (+ format version, cluster, user, account, clock) and the ONE read script that fills it
   lanes.py      ownership policy x preemption evidence -> lanes; Allocator (pure)
+  displace.py   what a submission may push off the nodes (§18; pure)
   chain.py      Chain / StageInstance / Edge model; plan(chain, snapshot, state) -> physical submissions (pure)
   state.py      derive / derive_adopted: task states from Slurm + records (pure)
   scripts.py    wrapper, submit, read scripts (text)
@@ -250,6 +251,7 @@ The remote root (default `~/.clusterq`) belongs to one user. Under `runs/<run>/`
 | `tasks/<index>.<job>.<restart>.start` and `.end` | Execution identity, timing, host and code revision at start, outcome, exit codes and reason at end. Each record is published by renaming a temporary file so nodes need no shared append log. |
 | `logs/<job>_<physical-index>.out`, `cancelled` | Slurm output by array element and cancellation requests by index set and time. |
 | `usage.json` | Measurements for reuse (§15). |
+| `may_displace` | One line per submission allowed to push others' jobs off (§18). |
 
 If submission loses its reply, check the intent against the Slurm comment token with `reconcile` before retrying. See §5.4 for chain journals. Local JSON and Markdown summaries are caches. Removing notification history can repeat messages.
 
@@ -298,3 +300,17 @@ Successful polls refresh the local cache. An optional status file includes recen
 SSH uses batch mode, a connection timeout and a multiplexing socket under `~/.ssh` with 600 seconds of persistence. Mutation scripts ignore hangup and broken-pipe signals to reduce interrupted writes. The transport quotes paths and transfers file bodies in quoted heredocs. Treat setup and commands as trusted shell code. The submission spec records environment names, while the remote command script contains their values. Keep the root private.
 
 The [offline tests](../tests/) put fake commands on PATH. Fake SSH runs the remote script locally. Stepping the fake scheduler evaluates dependencies and runs real wrappers with Slurm variables. Tests can simulate requeue, delayed accounting, lost replies and interruption after acceptance. These checks cannot establish site mail delivery, filesystem visibility delays, accounting precision or how a particular SSH configuration shares connections. See §§4.4 and 5.6 for site observations.
+
+## 18. Not displacing others' jobs
+
+A submission under a normal QOS with `--exclusive` can requeue every killable job on a node: the cluster allows it and the submitter is told nothing (seen on ELSC) **[E]**. Code: `displace.py`, pure; the reads are the snapshot (§2.2), taken in the same call as the run state for `submit` and `retry`.
+
+**The rule.** A submission *displaces* when `PreemptType` is QOS-based and a QOS it may run under lists a QOS in `Preempt` whose effective mode is not off. Its QOS is the one asked for (`--slurm-arg` wins over clusterq's flags, which win over `SBATCH_*`), else the association's `DefaultQOS`, else its only QOS, else `normal`; where the associations do not say, any QOS they allow. It asks for *whole nodes* with `--exclusive` (any value or unambiguous prefix), a memory request of 0, or a partition with `OverSubscribe=EXCLUSIVE` or `ExclusiveUser`. Both together are refused, before any mutation, unless `--may-displace`. A `PreemptType` that is neither QOS nor none cannot be judged: a whole-node request is refused with that reason. An unreadable state refuses it too.
+
+**Why static.** The job starts at an unknown time, so who runs on the nodes at submission is not a condition of the refusal. It only drives the note: when the idle resources of the eligible nodes do not hold all the tasks now, count the running jobs of others on those nodes under a QOS this one preempts.
+
+**Consent** is a line per submission in `runs/<run>/may_displace` (time, token), written by the same locked script as the intent. A retry reads it; `status` shows it; `--replace` moves it away with the old run.
+
+**Looking back** (`status`, once per ended run). Accounting keeps no link from a preempted job to the job that took its place, so the match is by node and time: another user's `PREEMPTED` record (`sacct -a -D -s PR`) under a QOS ours preempts, on one of our nodes, ending within `KillWait` + that QOS's `GraceTime` + `BatchStartTimeout` before one of our starts there. On ELSC, ends of preempted jobs cluster at about `KillWait` (30 s) before and at the preemptor's start **[E]** (read-only, 2026-12-30). An ordinary user can read this where `PrivateData` is none, as on ELSC **[E]**.
+
+**Not covered.** `#SBATCH` lines in a user's script never reach Slurm (the wrapper runs it with `bash`). A request just short of a whole node (every core or GPU by number) is not refused; the note covers it when the partition is full. Jobs submitted without clusterq are not seen.
